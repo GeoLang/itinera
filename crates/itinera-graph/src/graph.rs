@@ -4,9 +4,17 @@ use rstar::{RTree, primitives::GeomWithData};
 use serde::{Deserialize, Serialize};
 
 use crate::turn::RestrictionType;
-use crate::{BoundingBox, Coord, Edge, EdgeId, Node, NodeId, SpeedProfile, TurnRestriction};
+use crate::{
+    BoundingBox, Coord, Edge, EdgeId, Node, NodeId, SavedFile, SavedFileError, SpeedProfile,
+    TurnRestriction,
+};
 
 type IndexedPoint = GeomWithData<[f64; 2], u32>;
+
+const GRAPH_FILE: SavedFile = SavedFile {
+    magic: "itinera-graph-v2",
+    rebuild_command: "itinera import",
+};
 
 fn empty_network() -> String {
     "the loaded road network is empty".to_string()
@@ -325,14 +333,12 @@ impl Graph {
         id
     }
 
-    /// Serialize graph to compact binary format using bincode.
     pub fn to_bytes(&self) -> Vec<u8> {
-        bincode::serialize(self).expect("graph serialization should not fail")
+        GRAPH_FILE.encode(self)
     }
 
-    /// Deserialize graph from compact binary format.
-    pub fn from_bytes(data: &[u8]) -> Result<Self, bincode::Error> {
-        bincode::deserialize(data)
+    pub fn from_bytes(data: &[u8]) -> Result<Self, SavedFileError> {
+        GRAPH_FILE.decode(data)
     }
 }
 
@@ -546,19 +552,36 @@ mod tests {
     }
 
     #[test]
-    fn a_graph_bin_written_before_the_declared_bounds_field_is_rejected() {
-        let graph = sample_graph();
-        let old_format = bincode::serialize(&(
-            &graph.nodes,
-            &graph.edges,
-            &graph.offsets,
-            &graph.rev_edge_indices,
-            &graph.rev_offsets,
-            &graph.restrictions,
-        ))
-        .unwrap();
+    fn a_graph_bin_written_with_bincode_is_rejected_with_the_rebuild_command() {
+        // bincode 1 writes an empty graph as u64 lengths, one u32 per offset array, a None byte
+        let empty = 0u64.to_le_bytes().to_vec();
+        let one_offset = [1u64.to_le_bytes().as_slice(), &0u32.to_le_bytes()].concat();
+        let bincode_graph = [
+            empty.clone(),
+            empty.clone(),
+            one_offset.clone(),
+            empty.clone(),
+            one_offset,
+            empty,
+            vec![0],
+        ]
+        .concat();
 
-        let error = Graph::from_bytes(&old_format).unwrap_err();
-        assert!(error.to_string().contains("end of file"), "{error}");
+        let error = Graph::from_bytes(&bincode_graph).unwrap_err();
+
+        assert!(
+            matches!(error, SavedFileError::UnknownFormat { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("itinera import"), "{error}");
+    }
+
+    #[test]
+    fn a_truncated_graph_bin_is_reported_corrupt() {
+        let bytes = sample_graph().to_bytes();
+
+        let error = Graph::from_bytes(&bytes[..bytes.len() / 2]).unwrap_err();
+
+        assert!(matches!(error, SavedFileError::Corrupt { .. }), "{error}");
     }
 }

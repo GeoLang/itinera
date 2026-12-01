@@ -1,7 +1,12 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use itinera_graph::{Edge, Graph, NodeId, SpeedProfile};
+use itinera_graph::{Edge, Graph, NodeId, SavedFile, SavedFileError, SpeedProfile};
+
+const CH_FILE: SavedFile = SavedFile {
+    magic: "itinera-ch-v2",
+    rebuild_command: "itinera preprocess",
+};
 
 #[derive(Clone)]
 struct Neighbour {
@@ -61,6 +66,14 @@ impl Ord for CHState {
 }
 
 impl ContractionHierarchy {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        CH_FILE.encode(self)
+    }
+
+    pub fn from_bytes(data: &[u8]) -> Result<Self, SavedFileError> {
+        CH_FILE.decode(data)
+    }
+
     /// Build contraction hierarchy from a graph.
     ///
     /// Uses a simple node ordering based on edge-difference heuristic:

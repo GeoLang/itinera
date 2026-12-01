@@ -139,7 +139,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ch.graph.num_edges()
             );
 
-            let ch_data = bincode::serialize(&ch)?;
+            let ch_data = ch.to_bytes();
             std::fs::write(&output, &ch_data)?;
             println!(
                 "CH saved to: {output} ({:.2} MB)",
@@ -169,7 +169,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(ch_file) = ch_path {
                 println!("Loading CH from: {ch_file}");
                 let ch_data = std::fs::read(&ch_file)?;
-                let ch: itinera_core::ContractionHierarchy = bincode::deserialize(&ch_data)?;
+                let ch = itinera_core::ContractionHierarchy::from_bytes(&ch_data)?;
                 println!("CH loaded: {} edges", ch.graph.num_edges());
                 state = state.with_ch(ch);
             }

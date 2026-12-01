@@ -243,8 +243,8 @@ fn test_ch_serialization_roundtrip() {
     let profile = SpeedProfile::car();
     let ch = ContractionHierarchy::build(&g, &profile);
 
-    let bytes = bincode::serialize(&ch).unwrap();
-    let ch2: ContractionHierarchy = bincode::deserialize(&bytes).unwrap();
+    let bytes = ch.to_bytes();
+    let ch2 = ContractionHierarchy::from_bytes(&bytes).unwrap();
 
     let r1 = ch.query(NodeId(0), NodeId(4), &profile);
     let r2 = ch2.query(NodeId(0), NodeId(4), &profile);
@@ -253,6 +253,15 @@ fn test_ch_serialization_roundtrip() {
     if let (Some((c1, _)), Some((c2, _))) = (r1, r2) {
         assert!((c1 - c2).abs() < 0.01);
     }
+}
+
+#[test]
+fn a_graph_file_is_not_read_as_a_contraction_hierarchy() {
+    let graph_bytes = linear_5().to_bytes();
+
+    let error = ContractionHierarchy::from_bytes(&graph_bytes).unwrap_err();
+
+    assert!(error.to_string().contains("itinera preprocess"), "{error}");
 }
 
 #[test]

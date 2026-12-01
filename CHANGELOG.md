@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased] - 2026-12-01
+
+### Changed
+
+- graph.bin and the contraction hierarchy file are written with postcard
+  instead of bincode, which RUSTSEC-2025-0141 marks unmaintained. Each file
+  starts with `itinera-graph-v2` or `itinera-ch-v2`. A file written by an
+  earlier build fails to load with an error naming the command that rebuilds
+  it: run `itinera import` for graph.bin, then `itinera preprocess` for the
+  hierarchy. In the container, delete `/data/graph.bin` and the entrypoint
+  imports `/data/region.osm.pbf` again on the next start.
+
 ## [Unreleased] - 2026-11-05
 
 ### Fixed

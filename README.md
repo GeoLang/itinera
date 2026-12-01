@@ -16,7 +16,7 @@ The routing crates have no C dependencies. The server's JWT stack pulls in `aws-
 - **Contraction hierarchies**: bidirectional query over a hierarchy prebuilt with `itinera preprocess`, unpacked to a full path with turn-by-turn steps.
 - **Turn restrictions**: no-turn and only-turn relations from OSM, enforced by Dijkstra, A\* and the hierarchy.
 - **Isochrones**: concave hull around the nodes reachable within a time budget.
-- **OSM import**: XML and PBF into a compressed sparse row graph with a reverse index, saved with bincode.
+- **OSM import**: XML and PBF into a compressed sparse row graph with a reverse index, saved with postcard.
 - **Profiles**: car, bicycle, pedestrian and truck speed tables, see [Routing Profiles](#routing-profiles).
 - **Turn-by-turn**: maneuvers from the bearing change at each node.
 - **Map matching**: HMM snapping of GPS traces onto the loaded graph.

@@ -9,6 +9,7 @@ mod edge;
 mod graph;
 mod node;
 mod profile;
+mod saved_file;
 pub mod turn;
 
 pub use bbox::BoundingBox;
@@ -17,4 +18,5 @@ pub use edge::{Edge, EdgeId, ROAD_CLASS_NAMES, road_class_name};
 pub use graph::Graph;
 pub use node::{Node, NodeId};
 pub use profile::{SpeedProfile, TravelMode};
+pub use saved_file::{SavedFile, SavedFileError};
 pub use turn::{TurnCost, TurnRestriction};

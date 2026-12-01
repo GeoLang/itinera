@@ -10,7 +10,8 @@ authors.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-bincode = "1"
+postcard = { workspace = true }
+thiserror = { workspace = true }
 rstar = "0.12"
 
 [dev-dependencies]
