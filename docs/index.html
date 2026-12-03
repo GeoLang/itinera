@@ -182,17 +182,15 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <section>
 <div class="container">
 <h2>Quick Start</h2>
+<p>Download the <a href="https://download.geofabrik.de/europe/monaco-latest.osm.pbf">Monaco OSM extract</a> as <code>region.osm.pbf</code>. From a checkout, install the CLI, import the extract, and start the server.</p>
 <pre>cargo install --path crates/itinera-cli
 itinera import --input region.osm.pbf --output graph.bin
+itinera serve --bind 127.0.0.1:5000 --graph graph.bin</pre>
 
-# optional, for algorithm=ch, built for one profile
-itinera preprocess --graph graph.bin --output ch.bin --profile car
+<p>From another terminal, request a route from the port to Monte Carlo. The response includes distance, travel time, and turn instructions.</p>
+<pre>curl -fsS 'http://127.0.0.1:5000/route?from=43.7345,7.4203&amp;to=43.7397,7.4264&amp;profile=car'</pre>
 
-itinera serve --bind 0.0.0.0:5000 --graph graph.bin --ch ch.bin
-curl "http://localhost:5000/route?from=48.8566,2.3522&amp;to=48.8738,2.2950&amp;profile=car"
-
-# Docker: imports /data/region.osm.pbf on first start, serves on port 3000
-docker run -p 3000:3000 -v "$PWD/data:/data" ghcr.io/geolang/itinera:latest</pre>
+<p>See the <a href="https://github.com/GeoLang/itinera#quick-start">README</a> for optional contraction hierarchies, isochrones, and Docker setup.</p>
 </div>
 </section>
 

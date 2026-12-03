@@ -40,33 +40,45 @@ itinera/
 
 ## Quick Start
 
+Download the [Monaco OSM extract](https://download.geofabrik.de/europe/monaco-latest.osm.pbf)
+as `region.osm.pbf`. From a checkout, import it and start the router:
+
 ```bash
 cargo install --path crates/itinera-cli
-
-# .pbf is read as PBF, anything else as OSM XML
 itinera import --input region.osm.pbf --output graph.bin
-
-# optional, needed for algorithm=ch
-itinera preprocess --graph graph.bin --output ch.bin --profile car
-
-itinera serve --bind 0.0.0.0:5000 --graph graph.bin --ch ch.bin
-
-curl "http://localhost:5000/route?from=48.8566,2.3522&to=48.8738,2.2950&profile=car"
-curl "http://localhost:5000/route?from=48.8566,2.3522&to=48.8738,2.2950&algorithm=ch"
-curl "http://localhost:5000/isochrone?lat=48.8566&lon=2.3522&max_seconds=600"
-curl "http://localhost:5000/nearest?lat=48.8566&lon=2.3522"
+itinera serve --bind 127.0.0.1:5000 --graph graph.bin
 ```
 
-`serve` defaults to `--bind 0.0.0.0:5000 --graph graph.bin --profile car`. A hierarchy holds travel times for the profile it was built with, so `algorithm=ch` with a different `profile` gives wrong durations.
+In another terminal, ask for a driving route from the port to Monte Carlo
+and a ten-minute isochrone. The route includes metres, seconds, and turn
+instructions. The isochrone reports the reachable node count and the boundary
+as latitude-longitude pairs.
+
+```bash
+curl -fsS 'http://127.0.0.1:5000/route?from=43.7345,7.4203&to=43.7397,7.4264&profile=car'
+curl -fsS 'http://127.0.0.1:5000/isochrone?lat=43.7345&lon=7.4203&max_seconds=600'
+```
+
+To try contraction hierarchies, stop the server and build and load a hierarchy
+for the car profile. Add `&algorithm=ch` to the route URL above.
+
+```bash
+itinera preprocess --graph graph.bin --output ch.bin --profile car
+itinera serve --bind 127.0.0.1:5000 --graph graph.bin --ch ch.bin
+```
+
+A hierarchy stores travel times for the profile used to build it. Use that
+same profile for CH queries.
 
 The CLI also answers single queries without a server:
 
 ```bash
-itinera route --from 48.8566,2.3522 --to 48.8738,2.2950 --graph graph.bin
-itinera isochrone --center 48.8566,2.3522 --max-seconds 600 --graph graph.bin
+itinera route --from 43.7345,7.4203 --to 43.7397,7.4264 --graph graph.bin
+itinera isochrone --center 43.7345,7.4203 --max-seconds 600 --graph graph.bin
 ```
 
-`route` takes `--algorithm astar|dijkstra`. `isochrone` prints a GeoJSON Feature.
+`route` takes `--algorithm astar|dijkstra`. `isochrone` prints a summary
+followed by a GeoJSON Feature.
 
 ### Docker
 
