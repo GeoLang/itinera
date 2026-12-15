@@ -1,71 +1,45 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Itinera: Routing Engine in Rust</title>
-<style>
-*{margin:0;padding:0;box-sizing:border-box}
-:root{--bg:#0d1117;--card:#161b22;--border:#30363d;--text:#c9d1d9;--heading:#f0f6fc;--accent:#58a6ff;--accent2:#3fb950;--muted:#8b949e;--red:#f85149}
-body{background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;line-height:1.6}
-a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
-.container{max-width:1100px;margin:0 auto;padding:0 24px}
-header{border-bottom:1px solid var(--border);padding:64px 0 40px;text-align:center}
-header h1{font-size:3.5rem;color:var(--heading);margin-bottom:12px}
-header .tagline{font-size:1.3rem;color:var(--muted);max-width:750px;margin:0 auto}
-.badges{margin-top:20px;display:flex;gap:8px;justify-content:center;flex-wrap:wrap}
-.badges img{height:24px}
-.hero{display:flex;gap:16px;justify-content:center;margin-top:28px;flex-wrap:wrap}
-.hero a{background:var(--accent);color:#fff;padding:12px 28px;border-radius:6px;font-weight:600;font-size:1rem;transition:opacity .2s}
-.hero a:hover{text-decoration:none;opacity:.85}
-.hero a.secondary{background:var(--card);border:1px solid var(--border)}
-section{padding:56px 0}
-section h2{font-size:1.9rem;color:var(--heading);margin-bottom:28px;border-bottom:1px solid var(--border);padding-bottom:10px}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:20px}
-.card h3{color:var(--heading);margin-bottom:8px;font-size:1.1rem}
-.card ul{list-style:none;padding:0;margin:0}
-.card ul li{padding:3px 0;color:var(--text);font-size:.9rem}
-.card ul li::before{content:"✓ ";color:var(--accent2);font-weight:bold}
-code{background:#1c2128;padding:2px 6px;border-radius:4px;font-size:.85em;color:#f0f6fc}
-pre{background:#1c2128;border:1px solid var(--border);border-radius:8px;padding:16px;overflow-x:auto;font-size:.85rem;color:#f0f6fc;margin:12px 0}
-table{width:100%;border-collapse:collapse;margin:12px 0}
-th,td{padding:12px 16px;text-align:left;border-bottom:1px solid var(--border);font-size:.9rem}
-th{color:var(--heading);background:var(--card);position:sticky;top:0}
-.check{color:var(--accent2)}
-.cross{color:var(--red)}
-footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color:var(--muted);font-size:.85rem}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:16px;margin-top:24px}
-.stat{text-align:center;padding:20px;background:var(--card);border:1px solid var(--border);border-radius:8px}
-.stat .num{font-size:2rem;color:var(--heading);font-weight:bold}
-.stat .label{color:var(--muted);font-size:.85rem;margin-top:4px}
-@media(max-width:600px){header h1{font-size:2.2rem}.grid{grid-template-columns:1fr}}
-</style>
+<meta name="description" content="A routing engine in Rust for OpenStreetMap road networks: shortest paths, contraction hierarchies, isochrones, map matching and network analysis over HTTP.">
+<link rel="stylesheet" href="/assets/geolang-pages.css">
 </head>
 <body>
-<header>
-<div class="container">
-<h1>Itinera</h1>
-<p class="tagline">A routing engine in Rust for OpenStreetMap road networks: shortest paths, contraction hierarchies, isochrones, map matching and network analysis over HTTP.</p>
-<div class="badges">
-<img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="License">
-<img src="https://img.shields.io/badge/Rust-2024-orange" alt="Rust">
-<img src="https://github.com/GeoLang/itinera/actions/workflows/ci.yml/badge.svg" alt="CI">
-</div>
-<div class="hero">
-<a href="https://github.com/GeoLang/itinera">GitHub</a>
-<a href="https://github.com/GeoLang/itinera#quick-start" class="secondary">Quick Start</a>
-<a href="./openapi.yaml" class="secondary">OpenAPI spec</a>
-<a href="./api/" class="secondary">API docs</a>
-</div>
-<div class="stats">
+<a class="skip-link" href="#main">Skip to content</a>
+<header class="site-header">
+    <nav class="site-nav container" aria-label="Main">
+        <a class="site-brand" href="./">Itinera</a>
+        <div class="nav-links">
+            <a href="/#projects">All projects</a>
+            <a href="#api">REST API</a>
+            <a href="#quickstart">Quick start</a>
+            <a class="nav-source" href="https://github.com/GeoLang/itinera">GitHub</a>
+        </div>
+    </nav>
+</header>
+
+<main id="main">
+<section class="hero">
+    <div class="hero-content container">
+        <h1><span>Itinera</span></h1>
+        <p class="hero-sub">A routing engine in Rust for OpenStreetMap road networks: shortest paths, contraction hierarchies, isochrones, map matching and network analysis over HTTP.</p>
+        <div class="hero-actions">
+            <a class="btn btn-accent" href="#quickstart">Quick start</a>
+            <a class="btn" href="https://github.com/GeoLang/itinera#quick-start">Quick Start</a>
+            <a class="btn" href="./openapi.yaml">OpenAPI spec</a>
+            <a class="btn" href="./api/">API docs</a>
+        </div>
+        <div class="stats">
 <div class="stat"><div class="num">6</div><div class="label">Rust crates</div></div>
 <div class="stat"><div class="num">13</div><div class="label">HTTP endpoints</div></div>
 <div class="stat"><div class="num">170 us</div><div class="label">CH query on a 576-node grid, <a href="https://github.com/GeoLang/itinera#performance">measured</a></div></div>
 <div class="stat"><div class="num">0</div><div class="label">C dependencies in the routing core</div></div>
 </div>
-</div>
-</header>
+    </div>
+</section>
 
 <section>
 <div class="container">
@@ -152,10 +126,10 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 </div>
 </section>
 
-<section>
+<section id="api">
 <div class="container">
 <h2>REST API</h2>
-<table>
+<div aria-label="REST API" class="table-scroll" role="region" tabindex="0"><table>
 <thead>
 <tr><th>Method</th><th>Endpoint</th><th>Description</th></tr>
 </thead>
@@ -173,33 +147,38 @@ footer{border-top:1px solid var(--border);padding:32px 0;text-align:center;color
 <tr><td>GET</td><td><code>/healthz</code>, <code>/readyz</code></td><td>Liveness and readiness probes</td></tr>
 <tr><td>GET</td><td><code>/metrics</code></td><td>Prometheus metrics</td></tr>
 </tbody>
-</table>
+</table></div>
 <p style="margin-top:16px;color:var(--muted)"><strong>Query params:</strong> <code>profile</code> (car, bicycle, pedestrian, truck, defaulting to the server's <code>--profile</code>), <code>algorithm</code> on <code>/route</code> (astar by default, dijkstra, ch), <code>concavity</code> on <code>/isochrone</code> (default 2.0, lower follows the road network more closely)</p>
 <p style="margin-top:16px;color:var(--muted)"><strong>Auth:</strong> set <code>ITINERA_JWT_SECRET</code> and every endpoint except <code>/health</code>, <code>/healthz</code>, <code>/readyz</code> and <code>/metrics</code> requires an HS256 bearer JWT signed with it, carrying <code>sub</code>, <code>exp</code> and <code>role</code>. Leave it unset and the server answers everything. The full request and response shapes are in <a href="./openapi.yaml">openapi.yaml</a>.</p>
 </div>
 </section>
 
-<section>
+<section id="quickstart">
 <div class="container">
 <h2>Quick Start</h2>
 <p>Download the <a href="https://download.geofabrik.de/europe/monaco-latest.osm.pbf">Monaco OSM extract</a> as <code>region.osm.pbf</code>. From a checkout, install the CLI, import the extract, and start the server.</p>
 <pre>cargo install --path crates/itinera-cli
 itinera import --input region.osm.pbf --output graph.bin
 itinera serve --bind 127.0.0.1:5000 --graph graph.bin</pre>
-
 <p>From another terminal, request a route from the port to Monte Carlo. The response includes distance, travel time, and turn instructions.</p>
 <pre>curl -fsS 'http://127.0.0.1:5000/route?from=43.7345,7.4203&amp;to=43.7397,7.4264&amp;profile=car'</pre>
-
 <p>See the <a href="https://github.com/GeoLang/itinera#quick-start">README</a> for optional contraction hierarchies, isochrones, and Docker setup.</p>
 </div>
 </section>
+</main>
 
-<footer>
-<div class="container">
+<footer class="site-footer">
+    <div class="footer-inner container">
+        <div>
 <p>Itinera is free software under the <a href="https://github.com/GeoLang/itinera/blob/master/LICENSE">AGPL-3.0 license</a>.</p>
-<p style="margin-top:8px">Part of the <a href="https://github.com/GeoLang">GeoLang</a> geospatial platform.</p>
-<p>&copy; 2026 Grok Image Compression Inc. Licensed under AGPL-3.0-or-later.</p>
-</div>
+<p style="margin-top:8px">Part of the <a href="/">GeoLang</a> geospatial platform.</p>
+<p>© 2026 Grok Image Compression Inc. Licensed under AGPL-3.0-or-later.</p>
+        </div>
+        <div class="footer-links">
+            <a href="/#projects">All projects</a>
+            <a href="https://github.com/GeoLang/itinera/actions/workflows/ci.yml">CI status</a>
+        </div>
+    </div>
 </footer>
 </body>
 </html>
