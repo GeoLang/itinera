@@ -111,21 +111,6 @@
 </div>
 </section>
 
-<section>
-<div class="container">
-<h2>Architecture</h2>
-<pre>itinera/
-├── crates/
-│   ├── itinera-graph/    # CSR graph, nodes, edges, profiles, R-tree
-│   ├── itinera-core/     # Dijkstra, A*, CH, isochrones, maneuvers
-│   ├── itinera-osm/      # OSM XML + PBF import, tag parsing
-│   ├── itinera-match/    # HMM map matching of GPS traces, R-tree indexed
-│   ├── itinera-server/   # Axum HTTP API (route, nearest, isochrone, match, delivery, network analysis)
-│   └── itinera-cli/      # CLI binary (import, preprocess, serve, route, isochrone)
-└── docs/                 # This page</pre>
-</div>
-</section>
-
 <section id="api">
 <div class="container">
 <h2>REST API</h2>
