@@ -15,6 +15,7 @@
         <div class="nav-links">
             <a href="/#projects">All projects</a>
             <a href="#api">REST API</a>
+            <a href="#architecture">Architecture</a>
             <a href="#quickstart">Quick start</a>
             <a class="nav-source" href="https://github.com/GeoLang/itinera">GitHub</a>
         </div>
@@ -108,6 +109,36 @@
 </ul>
 </div>
 </div>
+</div>
+</section>
+
+<section id="architecture">
+<div class="container">
+<h2>Architecture</h2>
+<p>The HTTP server loads the graph once, then uses it to answer requests. You can build an optional contraction hierarchy with <code>itinera preprocess</code> and load it with <code>itinera serve --ch</code> to accelerate route queries for the profile used to build it.</p>
+<pre class="text-diagram" tabindex="0" role="region" aria-label="Itinera architecture diagram"><code>+----------------------------------+
+| OpenStreetMap extract (XML/PBF)  |
++-----------------+----------------+
+                  | parsed by
+                  v
++-----------------+----------------+
+| itinera import                   |
+| Builds and saves the road graph  |
++-----------------+----------------+
+                  | writes
+                  v
++-----------------+----------------+
+| graph.bin                        |
+| Road graph and turn restrictions |
++-----------------+----------------+
+                  | loaded by
+                  v
++-----------------+----------------+
+| itinera serve                    |
+| Loads the graph into memory      |
+| GET /route or GET /isochrone     |
+| Returns routes or reachability   |
++----------------------------------+</code></pre>
 </div>
 </section>
 
