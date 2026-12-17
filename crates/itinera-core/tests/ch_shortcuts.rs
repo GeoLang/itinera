@@ -4,7 +4,8 @@
 //! shortcut and a query never has to traverse one. These grids vary class and length so it does.
 
 use itinera_core::{ContractionHierarchy, dijkstra};
-use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile};
+use itinera_graph::turn::RestrictionType;
+use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TurnRestriction};
 
 const CELL_DEGREES: f64 = 0.001;
 const ARTERIAL_EVERY: u32 = 4;
@@ -79,13 +80,13 @@ fn shortcut_count(graph: &Graph, hierarchy: &ContractionHierarchy) -> usize {
 
 /// Walk the unpacked path over the original graph, so a path that skips the nodes inside a
 /// shortcut fails here even when the reported cost is right.
-fn walked_cost(graph: &Graph, path: &[NodeId], profile: &SpeedProfile) -> f64 {
+fn walked_cost(graph: &Graph, node_ids: &[u32], profile: &SpeedProfile) -> f64 {
     let mut total = 0.0;
-    for hop in path.windows(2) {
+    for hop in node_ids.windows(2) {
         let cheapest = graph
-            .outgoing_edges(hop[0])
+            .outgoing_edges(NodeId(hop[0]))
             .iter()
-            .filter(|edge| edge.to == hop[1])
+            .filter(|edge| edge.to == NodeId(hop[1]))
             .map(|edge| graph.edge_weight(edge, profile))
             .fold(f64::INFINITY, f64::min);
         assert!(
@@ -103,18 +104,19 @@ fn assert_matches_dijkstra(graph: &Graph, hierarchy: &ContractionHierarchy, from
     let profile = SpeedProfile::car();
     let expected = dijkstra(graph, NodeId(from), NodeId(to), &profile)
         .unwrap_or_else(|error| panic!("dijkstra {from} -> {to}: {error}"));
-    let (cost, path) = hierarchy
+    let route = hierarchy
         .query(NodeId(from), NodeId(to), &profile)
         .unwrap_or_else(|| panic!("ch query {from} -> {to} found no path"));
+    let cost = route.duration_s;
 
     assert!(
         (cost - expected.duration_s).abs() < 1e-6,
         "ch cost {cost} but dijkstra {} for {from} -> {to}",
         expected.duration_s
     );
-    assert_eq!(*path.first().unwrap(), NodeId(from));
-    assert_eq!(*path.last().unwrap(), NodeId(to));
-    let walked = walked_cost(graph, &path, &profile);
+    assert_eq!(*route.node_ids.first().unwrap(), from);
+    assert_eq!(*route.node_ids.last().unwrap(), to);
+    let walked = walked_cost(graph, &route.node_ids, &profile);
     assert!(
         (walked - cost).abs() < 1e-6,
         "unpacked path costs {walked} but the query reported {cost} for {from} -> {to}"
@@ -171,7 +173,90 @@ fn ch_query_matches_dijkstra_under_the_pedestrian_profile() {
     assert!(shortcut_count(&graph, &hierarchy) > 0);
 
     let expected = dijkstra(&graph, NodeId(0), NodeId(35), &profile).unwrap();
-    let (cost, path) = hierarchy.query(NodeId(0), NodeId(35), &profile).unwrap();
-    assert!((cost - expected.duration_s).abs() < 1e-6);
-    assert!((walked_cost(&graph, &path, &profile) - cost).abs() < 1e-6);
+    let route = hierarchy.query(NodeId(0), NodeId(35), &profile).unwrap();
+    assert!((route.duration_s - expected.duration_s).abs() < 1e-6);
+    assert!((walked_cost(&graph, &route.node_ids, &profile) - route.duration_s).abs() < 1e-6);
+}
+
+#[test]
+fn a_ch_route_over_shortcuts_is_drawn_through_the_bends_of_the_roads_under_them() {
+    let side = 6;
+    let mut graph = varied_grid(side);
+    for edge in &mut graph.edges {
+        // one bend per edge, at a latitude no other edge uses
+        let bend = f64::from(edge.from.0) + f64::from(edge.to.0) / 100.0;
+        edge.geometry = vec![Coord::new(bend, 0.0)];
+    }
+    let profile = SpeedProfile::car();
+    let hierarchy = ContractionHierarchy::build(&graph, &profile);
+    assert!(shortcut_count(&graph, &hierarchy) > 0);
+
+    for from in 0..side * side {
+        for to in 0..side * side {
+            let route = hierarchy.query(NodeId(from), NodeId(to), &profile).unwrap();
+
+            let mut expected = vec![graph.nodes[from as usize].coord];
+            for hop in route.node_ids.windows(2) {
+                let bend = f64::from(hop[0]) + f64::from(hop[1]) / 100.0;
+                expected.push(Coord::new(bend, 0.0));
+                expected.push(graph.nodes[hop[1] as usize].coord);
+            }
+            assert_eq!(route.geometry, expected, "{from} -> {to}");
+        }
+    }
+}
+
+#[test]
+fn a_ch_route_takes_the_direct_road_when_the_turn_onto_the_faster_shortcut_is_banned() {
+    const DIRECT_WAY: i64 = 20;
+    const DETOUR_WAY: i64 = 21;
+    let node = |id: u32| Node {
+        id: NodeId(id),
+        coord: Coord::new(0.0, f64::from(id) * CELL_DEGREES),
+        osm_id: i64::from(id) + 1,
+        ch_level: 0,
+    };
+    let edge = |from: u32, to: u32, way_id: i64, distance_m: f64| Edge {
+        from: NodeId(from),
+        to: NodeId(to),
+        distance_m,
+        duration_s: 0.0,
+        way_id,
+        road_class: TERTIARY_CLASS,
+        oneway: true,
+        name: None,
+        geometry: Vec::new(),
+    };
+    let mut graph = Graph::build(
+        (0..9).map(node).collect(),
+        vec![
+            edge(1, 2, DIRECT_WAY, 5000.0),
+            edge(1, 0, DETOUR_WAY, 1000.0),
+            edge(0, 2, 22, 1000.0),
+            // side streets make contraction take node 0 first, so 1, 0, 2 becomes a shortcut
+            edge(3, 1, 1, 1000.0),
+            edge(4, 1, 2, 1000.0),
+            edge(5, 1, 3, 1000.0),
+            edge(2, 6, 4, 1000.0),
+            edge(2, 7, 5, 1000.0),
+            edge(2, 8, 6, 1000.0),
+        ],
+    );
+    graph.restrictions.push(TurnRestriction {
+        via_node: NodeId(1),
+        from_way: 1,
+        to_way: DETOUR_WAY,
+        restriction_type: RestrictionType::No,
+    });
+    let profile = SpeedProfile::car();
+    let hierarchy = ContractionHierarchy::build(&graph, &profile);
+    assert_eq!(hierarchy.node_order[0], NodeId(0));
+
+    let banned = hierarchy.query(NodeId(3), NodeId(6), &profile).unwrap();
+    assert_eq!(banned.node_ids, vec![3, 1, 2, 6]);
+    assert_eq!(banned.distance_m, 7000.0);
+
+    let allowed = hierarchy.query(NodeId(4), NodeId(6), &profile).unwrap();
+    assert_eq!(allowed.node_ids, vec![4, 1, 0, 2, 6]);
+    assert_eq!(allowed.distance_m, 4000.0);
 }

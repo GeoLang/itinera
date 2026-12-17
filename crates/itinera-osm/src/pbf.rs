@@ -1,32 +1,31 @@
-use std::collections::HashMap;
 use std::path::Path;
 
 use osmpbf::{BlobDecode, BlobReader, Element, ElementReader, HeaderBBox};
 
-use itinera_graph::{BoundingBox, Coord, Edge, Graph, Node, NodeId, TurnRestriction};
+use itinera_graph::{BoundingBox, Coord, Graph};
 
 use crate::error::OsmError;
-use crate::parser::ImportStats;
-use crate::tags::{highway_to_road_class, is_oneway};
+use crate::parser::{ImportStats, OsmImporter, OsmRestriction, OsmWay};
+use crate::tags::highway_to_road_class;
 
 /// Parse an OSM PBF file and build a routing graph.
 pub fn parse_pbf(path: &Path) -> Result<(Graph, ImportStats), OsmError> {
-    let declared_bounds = read_declared_bounds(path)?;
+    let mut importer = OsmImporter::new();
+    importer.declared_bounds = read_declared_bounds(path)?;
     let reader = ElementReader::from_path(path)
         .map_err(|e| OsmError::Io(std::io::Error::other(e.to_string())))?;
 
-    let mut osm_nodes: HashMap<i64, Coord> = HashMap::new();
-    let mut ways: Vec<PbfWay> = Vec::new();
-    let mut restrictions: Vec<PbfRestriction> = Vec::new();
-
-    // First pass: collect all nodes, ways, and relations
     reader
         .for_each(|element| match element {
             Element::Node(node) => {
-                osm_nodes.insert(node.id(), Coord::new(node.lat(), node.lon()));
+                importer
+                    .osm_nodes
+                    .insert(node.id(), Coord::new(node.lat(), node.lon()));
             }
             Element::DenseNode(node) => {
-                osm_nodes.insert(node.id(), Coord::new(node.lat(), node.lon()));
+                importer
+                    .osm_nodes
+                    .insert(node.id(), Coord::new(node.lat(), node.lon()));
             }
             Element::Way(way) => {
                 let tags: Vec<(String, String)> = way
@@ -41,7 +40,7 @@ pub fn parse_pbf(path: &Path) -> Result<(Graph, ImportStats), OsmError> {
                     .unwrap_or_default();
 
                 if !highway.is_empty() && highway_to_road_class(&highway) > 0 {
-                    ways.push(PbfWay {
+                    importer.ways.push(OsmWay {
                         way_id: way.id(),
                         node_refs: way.refs().collect(),
                         tags,
@@ -80,7 +79,7 @@ pub fn parse_pbf(path: &Path) -> Result<(Graph, ImportStats), OsmError> {
                     }
 
                     if from_way != 0 && to_way != 0 && via_node != 0 {
-                        restrictions.push(PbfRestriction {
+                        importer.restrictions.push(OsmRestriction {
                             from_way,
                             to_way,
                             via_node,
@@ -92,151 +91,7 @@ pub fn parse_pbf(path: &Path) -> Result<(Graph, ImportStats), OsmError> {
         })
         .map_err(|e| OsmError::Io(std::io::Error::other(e.to_string())))?;
 
-    let mut stats = ImportStats {
-        nodes_parsed: osm_nodes.len(),
-        ways_parsed: ways.len(),
-        ..Default::default()
-    };
-
-    // Determine graph nodes (intersections + endpoints)
-    let mut node_usage: HashMap<i64, u32> = HashMap::new();
-    for way in &ways {
-        for (i, &nref) in way.node_refs.iter().enumerate() {
-            let count = node_usage.entry(nref).or_insert(0);
-            if i == 0 || i == way.node_refs.len() - 1 {
-                *count += 2;
-            } else {
-                *count += 1;
-            }
-        }
-    }
-
-    let graph_node_osm_ids: Vec<i64> = node_usage
-        .iter()
-        .filter(|&(_, &count)| count >= 2)
-        .map(|(&id, _)| id)
-        .collect();
-
-    let mut osm_to_internal: HashMap<i64, u32> = HashMap::new();
-    let mut nodes = Vec::new();
-
-    for (idx, &osm_id) in graph_node_osm_ids.iter().enumerate() {
-        if let Some(&coord) = osm_nodes.get(&osm_id) {
-            osm_to_internal.insert(osm_id, idx as u32);
-            nodes.push(Node {
-                id: NodeId(idx as u32),
-                coord,
-                osm_id,
-                ch_level: 0,
-            });
-        }
-    }
-
-    stats.nodes_in_graph = nodes.len();
-
-    // Build edges
-    let mut edges = Vec::new();
-
-    for way in &ways {
-        let road_class = highway_to_road_class(&way.highway);
-        if road_class == 0 {
-            continue;
-        }
-
-        let oneway = is_oneway(&way.tags, &way.highway);
-        let name: Option<String> = way
-            .tags
-            .iter()
-            .find(|(k, _)| k == "name")
-            .map(|(_, v)| v.clone());
-
-        let mut segment_start = 0;
-        for i in 1..way.node_refs.len() {
-            let nref = way.node_refs[i];
-            let is_graph_node = osm_to_internal.contains_key(&nref);
-            let is_last = i == way.node_refs.len() - 1;
-
-            if is_graph_node || is_last {
-                let from_osm = way.node_refs[segment_start];
-                let to_osm = nref;
-
-                if let (Some(&from_id), Some(&to_id)) =
-                    (osm_to_internal.get(&from_osm), osm_to_internal.get(&to_osm))
-                {
-                    let mut distance = 0.0;
-                    let mut geometry = Vec::new();
-                    for j in segment_start..i {
-                        let a_osm = way.node_refs[j];
-                        let b_osm = way.node_refs[j + 1];
-                        if let (Some(&a_coord), Some(&b_coord)) =
-                            (osm_nodes.get(&a_osm), osm_nodes.get(&b_osm))
-                        {
-                            distance += a_coord.distance_to(b_coord);
-                            if j > segment_start {
-                                geometry.push(a_coord);
-                            }
-                        }
-                    }
-
-                    edges.push(Edge {
-                        from: NodeId(from_id),
-                        to: NodeId(to_id),
-                        distance_m: distance,
-                        duration_s: 0.0,
-                        way_id: way.way_id,
-                        road_class,
-                        oneway,
-                        name: name.clone(),
-                        geometry: geometry.clone(),
-                    });
-
-                    if !oneway {
-                        let mut rev_geom = geometry;
-                        rev_geom.reverse();
-                        edges.push(Edge {
-                            from: NodeId(to_id),
-                            to: NodeId(from_id),
-                            distance_m: distance,
-                            duration_s: 0.0,
-                            way_id: way.way_id,
-                            road_class,
-                            oneway: false,
-                            name: name.clone(),
-                            geometry: rev_geom,
-                        });
-                    }
-                }
-
-                segment_start = i;
-            }
-        }
-    }
-
-    stats.edges_created = edges.len();
-    let mut graph = Graph::build(nodes, edges);
-    graph.declared_bounds = declared_bounds;
-
-    // Add turn restrictions
-    for restriction in &restrictions {
-        if let Some(&via_internal) = osm_to_internal.get(&restriction.via_node) {
-            let restriction_type = if restriction.restriction_type.starts_with("no_") {
-                itinera_graph::turn::RestrictionType::No
-            } else if restriction.restriction_type.starts_with("only_") {
-                itinera_graph::turn::RestrictionType::Only
-            } else {
-                continue;
-            };
-
-            graph.restrictions.push(TurnRestriction {
-                via_node: NodeId(via_internal),
-                from_way: restriction.from_way,
-                to_way: restriction.to_way,
-                restriction_type,
-            });
-        }
-    }
-
-    Ok((graph, stats))
+    importer.build_graph()
 }
 
 fn read_declared_bounds(path: &Path) -> Result<Option<BoundingBox>, OsmError> {
@@ -258,23 +113,10 @@ fn to_io_error(error: osmpbf::Error) -> OsmError {
     OsmError::Io(std::io::Error::other(error.to_string()))
 }
 
-struct PbfWay {
-    way_id: i64,
-    node_refs: Vec<i64>,
-    tags: Vec<(String, String)>,
-    highway: String,
-}
-
-struct PbfRestriction {
-    from_way: i64,
-    to_way: i64,
-    via_node: i64,
-    restriction_type: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use itinera_graph::{Edge, NodeId};
 
     const MONACO_LEFT: f64 = 7.40;
     const MONACO_RIGHT: f64 = 7.45;
@@ -300,12 +142,12 @@ mod tests {
         bytes
     }
 
+    fn zigzag(value: i64) -> u64 {
+        ((value << 1) ^ (value >> 63)) as u64
+    }
+
     fn zigzag_field(field_number: u64, degrees: f64) -> Vec<u8> {
-        let nanodegrees = (degrees * 1e9) as i64;
-        varint_field(
-            field_number,
-            ((nanodegrees << 1) ^ (nanodegrees >> 63)) as u64,
-        )
+        varint_field(field_number, zigzag((degrees * 1e9) as i64))
     }
 
     fn length_delimited_field(field_number: u64, value: &[u8]) -> Vec<u8> {
@@ -314,6 +156,38 @@ mod tests {
         push_varint(value.len() as u64, &mut bytes);
         bytes.extend_from_slice(value);
         bytes
+    }
+
+    fn packed_field(field_number: u64, values: &[u64]) -> Vec<u8> {
+        let mut packed = Vec::new();
+        for &value in values {
+            push_varint(value, &mut packed);
+        }
+        length_delimited_field(field_number, &packed)
+    }
+
+    fn delta_field(field_number: u64, ids: &[i64]) -> Vec<u8> {
+        let mut previous = 0;
+        let mut deltas = Vec::new();
+        for &id in ids {
+            deltas.push(zigzag(id - previous));
+            previous = id;
+        }
+        packed_field(field_number, &deltas)
+    }
+
+    fn file_block(blob_type: &[u8], contents: &[u8]) -> Vec<u8> {
+        let mut blob = length_delimited_field(1, contents);
+        blob.extend(varint_field(2, contents.len() as u64));
+
+        let mut blob_header = length_delimited_field(1, blob_type);
+        blob_header.extend(varint_field(3, blob.len() as u64));
+
+        let mut block = Vec::new();
+        block.extend((blob_header.len() as u32).to_be_bytes());
+        block.extend(blob_header);
+        block.extend(blob);
+        block
     }
 
     // a PBF file holding nothing but an OSMHeader blob
@@ -328,17 +202,24 @@ mod tests {
         }
         header_block.extend(length_delimited_field(4, b"OsmSchema-V0.6"));
 
-        let mut blob = length_delimited_field(1, &header_block);
-        blob.extend(varint_field(2, header_block.len() as u64));
+        file_block(b"OSMHeader", &header_block)
+    }
 
-        let mut blob_header = length_delimited_field(1, b"OSMHeader");
-        blob_header.extend(varint_field(3, blob.len() as u64));
+    fn pbf_node(id: i64, lat: f64, lon: f64) -> Vec<u8> {
+        // pbf nodes count in units of 100 nanodegrees
+        let units = |degrees: f64| zigzag((degrees * 1e7).round() as i64);
+        let mut node = varint_field(1, zigzag(id));
+        node.extend(varint_field(8, units(lat)));
+        node.extend(varint_field(9, units(lon)));
+        length_delimited_field(1, &node)
+    }
 
-        let mut file = Vec::new();
-        file.extend((blob_header.len() as u32).to_be_bytes());
-        file.extend(blob_header);
-        file.extend(blob);
-        file
+    fn pbf_way(id: u64, keys: &[u64], values: &[u64], node_refs: &[i64]) -> Vec<u8> {
+        let mut way = varint_field(1, id);
+        way.extend(packed_field(2, keys));
+        way.extend(packed_field(3, values));
+        way.extend(delta_field(8, node_refs));
+        length_delimited_field(3, &way)
     }
 
     fn parse_written_pbf(name: &str, contents: &[u8]) -> Graph {
@@ -366,6 +247,79 @@ mod tests {
         let graph = parse_written_pbf("no-bbox", &header_only_pbf(false));
 
         assert!(graph.declared_bounds.is_none());
+    }
+
+    #[test]
+    fn ways_and_turn_restrictions_of_a_pbf_reach_the_graph() {
+        let strings = [
+            "",
+            "highway",
+            "primary",
+            "oneway",
+            "-1",
+            "type",
+            "restriction",
+            "no_left_turn",
+            "from",
+            "via",
+            "to",
+        ];
+        let [
+            highway,
+            primary,
+            oneway,
+            minus_one,
+            type_key,
+            restriction,
+            no_left_turn,
+        ] = [1, 2, 3, 4, 5, 6, 7];
+        let [from, via, to] = [8, 9, 10];
+        let [node_member, way_member] = [0, 1];
+
+        let string_table: Vec<u8> = strings
+            .iter()
+            .flat_map(|string| length_delimited_field(1, string.as_bytes()))
+            .collect();
+
+        let mut nodes = pbf_node(1, 48.00, 2.00);
+        nodes.extend(pbf_node(2, 48.01, 2.01));
+        nodes.extend(pbf_node(3, 48.00, 2.02));
+        nodes.extend(pbf_node(4, 48.00, 2.03));
+
+        let mut ways = pbf_way(100, &[highway, oneway], &[primary, minus_one], &[1, 2, 3]);
+        ways.extend(pbf_way(101, &[highway], &[primary], &[3, 4]));
+
+        let mut relation = varint_field(1, 1000);
+        relation.extend(packed_field(2, &[type_key, restriction]));
+        relation.extend(packed_field(3, &[restriction, no_left_turn]));
+        relation.extend(packed_field(8, &[from, via, to]));
+        relation.extend(delta_field(9, &[101, 3, 100]));
+        relation.extend(packed_field(10, &[way_member, node_member, way_member]));
+        let relations = length_delimited_field(4, &relation);
+
+        let mut block = length_delimited_field(1, &string_table);
+        for group in [nodes, ways, relations] {
+            block.extend(length_delimited_field(2, &group));
+        }
+        let mut file = header_only_pbf(false);
+        file.extend(file_block(b"OSMData", &block));
+
+        let graph = parse_written_pbf("roads", &file);
+
+        assert_eq!(graph.num_nodes(), 3);
+        assert_eq!(graph.num_edges(), 3);
+        let osm_id = |id: NodeId| graph.nodes[id.0 as usize].osm_id;
+        let bent_road: Vec<&Edge> = graph.edges.iter().filter(|e| e.way_id == 100).collect();
+        assert_eq!(bent_road.len(), 1);
+        assert_eq!(osm_id(bent_road[0].from), 3);
+        assert_eq!(osm_id(bent_road[0].to), 1);
+        assert_eq!(bent_road[0].geometry.len(), 1);
+        assert!((bent_road[0].geometry[0].lat - 48.01).abs() < 1e-9);
+        assert!((bent_road[0].geometry[0].lon - 2.01).abs() < 1e-9);
+
+        let junction = bent_road[0].from;
+        assert!(graph.turn_is_banned(junction, 101, 100));
+        assert!(!graph.turn_is_banned(junction, 100, 101));
     }
 
     #[test]

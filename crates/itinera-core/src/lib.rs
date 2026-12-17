@@ -17,5 +17,5 @@ pub use ch::ContractionHierarchy;
 pub use dijkstra::dijkstra;
 pub use error::RoutingError;
 pub use isochrone::{DEFAULT_CONCAVITY, isochrone};
-pub use maneuver::{annotate_maneuvers, detect_maneuver};
-pub use route::{Route, RouteStep, StepManeuver, route_from_path};
+pub use maneuver::detect_maneuver;
+pub use route::{Route, RouteStep, StepManeuver, route_from_edges};

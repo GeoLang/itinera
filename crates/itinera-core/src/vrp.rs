@@ -180,7 +180,7 @@ fn two_opt_gain(
         if return_to_depot {
             0
         } else {
-            return dist[prev_i][node_i] + dist[node_j][0] - dist[prev_i][node_j] - dist[node_i][0];
+            return dist[prev_i][node_i] - dist[prev_i][node_j];
         }
     } else {
         tour[j + 1]
@@ -299,6 +299,27 @@ mod tests {
         let result = optimize_route(&depot, &stops, false);
         // Optimal: 0→1→2 (sequential along the line)
         assert_eq!(result.order, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn a_route_that_ends_at_the_last_stop_is_not_charged_for_the_trip_back() {
+        let stop = |lat: f64, lng: f64| Stop {
+            id: String::new(),
+            lat,
+            lng,
+        };
+        let stops = vec![
+            stop(0.03, 0.04),
+            stop(0.04, 0.04),
+            stop(0.09, 0.09),
+            stop(0.10, 0.10),
+        ];
+
+        let result = optimize_route(&stop(0.0, 0.0), &stops, false);
+
+        // the shortest of all 24 visiting orders is 16106.9 m
+        assert_eq!(result.order, vec![0, 1, 2, 3]);
+        assert!((result.total_distance - 16_106.9).abs() < 0.1);
     }
 
     #[test]

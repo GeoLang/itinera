@@ -12,9 +12,7 @@ use serde::{Deserialize, Serialize};
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
-use itinera_core::{
-    DEFAULT_CONCAVITY, Route, astar, dijkstra, isochrone, network_analysis, route_from_path, vrp,
-};
+use itinera_core::{DEFAULT_CONCAVITY, Route, astar, dijkstra, isochrone, network_analysis, vrp};
 use itinera_graph::{Coord, Graph, NodeId, SpeedProfile};
 use itinera_match::{GpsPoint, MapMatchRequest, MapMatchResult, MatchProfile, match_trace};
 
@@ -168,7 +166,7 @@ async fn route_handler(
                     "contraction hierarchy not available; use 'astar' or 'dijkstra'".to_string(),
                 )
             })?;
-            let (cost, path) = ch.query(source, target, &profile).ok_or_else(|| {
+            let route = ch.query(source, target, &profile).ok_or_else(|| {
                 (
                     StatusCode::NOT_FOUND,
                     Json(ErrorResponse {
@@ -176,9 +174,6 @@ async fn route_handler(
                     }),
                 )
             })?;
-
-            let node_ids: Vec<u32> = path.iter().map(|nid| nid.0).collect();
-            let route = route_from_path(&state.graph, &node_ids, &profile, cost);
 
             Ok(Json(RouteResponse {
                 distance_m: route.distance_m,

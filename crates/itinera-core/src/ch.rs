@@ -3,6 +3,8 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use itinera_graph::{Edge, Graph, NodeId, SavedFile, SavedFileError, SpeedProfile};
 
+use crate::route::{Route, route_from_edges};
+
 const CH_FILE: SavedFile = SavedFile {
     magic: "itinera-ch-v2",
     rebuild_command: "itinera preprocess",
@@ -260,12 +262,7 @@ impl ContractionHierarchy {
     }
 
     /// Query shortest path using bidirectional CH search.
-    pub fn query(
-        &self,
-        source: NodeId,
-        target: NodeId,
-        profile: &SpeedProfile,
-    ) -> Option<(f64, Vec<NodeId>)> {
+    pub fn query(&self, source: NodeId, target: NodeId, profile: &SpeedProfile) -> Option<Route> {
         let n = self.graph.num_nodes();
         let src_idx = source.0 as usize;
         let tgt_idx = target.0 as usize;
@@ -275,16 +272,16 @@ impl ContractionHierarchy {
         }
 
         if source == target {
-            return Some((0.0, vec![source]));
+            return Some(route_from_edges(&self.graph, source, &[], profile, 0.0));
         }
 
         let mut fwd_dist: Vec<HashMap<i64, f64>> = vec![HashMap::new(); n];
-        let mut fwd_prev: Vec<HashMap<i64, (u32, i64)>> = vec![HashMap::new(); n];
+        let mut fwd_prev: Vec<HashMap<i64, (usize, i64)>> = vec![HashMap::new(); n];
         let mut fwd_settled: Vec<HashSet<i64>> = vec![HashSet::new(); n];
         fwd_dist[src_idx].insert(0, 0.0);
 
         let mut bwd_dist: Vec<HashMap<i64, f64>> = vec![HashMap::new(); n];
-        let mut bwd_prev: Vec<HashMap<i64, (u32, i64)>> = vec![HashMap::new(); n];
+        let mut bwd_prev: Vec<HashMap<i64, (usize, i64)>> = vec![HashMap::new(); n];
         let mut bwd_settled: Vec<HashSet<i64>> = vec![HashSet::new(); n];
         bwd_dist[tgt_idx].insert(0, 0.0);
 
@@ -355,7 +352,7 @@ impl ContractionHierarchy {
                                     .unwrap_or(f64::INFINITY);
                                 if new_cost < better {
                                     fwd_dist[to_idx].insert(next_way, new_cost);
-                                    fwd_prev[to_idx].insert(next_way, (node.0, way));
+                                    fwd_prev[to_idx].insert(next_way, (edge_idx, way));
                                     fwd_heap.push(CHState {
                                         cost: new_cost,
                                         node: edge.to,
@@ -410,7 +407,7 @@ impl ContractionHierarchy {
                                     .unwrap_or(f64::INFINITY);
                                 if new_cost < better {
                                     bwd_dist[from_idx].insert(next_way, new_cost);
-                                    bwd_prev[from_idx].insert(next_way, (node.0, way));
+                                    bwd_prev[from_idx].insert(next_way, (ei as usize, way));
                                     bwd_heap.push(CHState {
                                         cost: new_cost,
                                         node: edge.from,
@@ -432,98 +429,80 @@ impl ContractionHierarchy {
 
         let (meet, meet_fwd_way, meet_bwd_way) = meeting?;
 
-        let mut fwd_path = Vec::new();
-        {
-            let mut current = meet.0 as usize;
-            let mut cur_way = meet_fwd_way;
-            while current != src_idx {
-                fwd_path.push(NodeId(current as u32));
-                let &(prev_node, prev_way) = fwd_prev[current].get(&cur_way)?;
-                current = prev_node as usize;
-                cur_way = prev_way;
-            }
-            fwd_path.push(source);
-            fwd_path.reverse();
+        let mut packed_edges = Vec::new();
+
+        let (mut current, mut way) = (meet, meet_fwd_way);
+        while current != source {
+            let (edge_idx, previous_way) = fwd_prev[current.0 as usize][&way];
+            packed_edges.push(edge_idx);
+            current = self.graph.edges[edge_idx].from;
+            way = previous_way;
+        }
+        packed_edges.reverse();
+
+        let (mut current, mut way) = (meet, meet_bwd_way);
+        while current != target {
+            let (edge_idx, next_way) = bwd_prev[current.0 as usize][&way];
+            packed_edges.push(edge_idx);
+            current = self.graph.edges[edge_idx].to;
+            way = next_way;
         }
 
-        let mut bwd_path = Vec::new();
-        {
-            let mut current = meet.0 as usize;
-            let mut cur_way = meet_bwd_way;
-            while current != tgt_idx {
-                let &(next_node, next_way) = bwd_prev[current].get(&cur_way)?;
-                current = next_node as usize;
-                cur_way = next_way;
-                bwd_path.push(NodeId(current as u32));
-            }
+        let mut edges = Vec::new();
+        for edge_idx in packed_edges {
+            self.unpack_edge(edge_idx, profile, &mut edges);
         }
 
-        let mut packed_path = fwd_path;
-        packed_path.extend(bwd_path);
-
-        let full_path = self.unpack_path(&packed_path, profile);
-
-        Some((best_cost, full_path))
+        Some(route_from_edges(
+            &self.graph,
+            source,
+            &edges,
+            profile,
+            best_cost,
+        ))
     }
 
-    /// Unpack a path that may contain shortcuts into a full node sequence.
-    fn unpack_path(&self, path: &[NodeId], profile: &SpeedProfile) -> Vec<NodeId> {
-        if path.len() <= 1 {
-            return path.to_vec();
-        }
-
-        let mut result = Vec::new();
-        result.push(path[0]);
-
-        for window in path.windows(2) {
-            self.unpack_edge(window[0], window[1], profile, &mut result);
-        }
-
-        result
+    fn edges_between(&self, from: NodeId, to: NodeId) -> impl Iterator<Item = usize> {
+        let start = self.graph.offsets[from.0 as usize] as usize;
+        let end = self.graph.offsets[from.0 as usize + 1] as usize;
+        (start..end).filter(move |&edge_idx| self.graph.edges[edge_idx].to == to)
     }
 
-    /// Recursively unpack a single edge (which may be a shortcut) into the result vec.
-    fn unpack_edge(
-        &self,
-        from: NodeId,
-        to: NodeId,
+    fn unpack_edge<'hierarchy>(
+        &'hierarchy self,
+        edge_idx: usize,
         profile: &SpeedProfile,
-        result: &mut Vec<NodeId>,
+        unpacked: &mut Vec<&'hierarchy Edge>,
     ) {
-        let from_idx = from.0 as usize;
-        if from_idx >= self.graph.nodes.len() {
-            result.push(to);
+        let edge = &self.graph.edges[edge_idx];
+        let Some(middle) = self.shortcut_middle[edge_idx] else {
+            unpacked.push(edge);
             return;
-        }
+        };
 
-        let start = self.graph.offsets[from_idx] as usize;
-        let end = self.graph.offsets[from_idx + 1] as usize;
+        let halves_weight = |&(first_half, second_half): &(usize, usize)| {
+            self.edge_weight(first_half, profile) + self.edge_weight(second_half, profile)
+        };
+        let (first_half, second_half) = self
+            .edges_between(edge.from, middle)
+            .filter(|&first_half| self.first_way(first_half) == self.first_way(edge_idx))
+            .flat_map(|first_half| {
+                self.edges_between(middle, edge.to)
+                    .map(move |second_half| (first_half, second_half))
+            })
+            .filter(|&(first_half, second_half)| {
+                self.last_way(second_half) == self.last_way(edge_idx)
+                    && !self.graph.turn_is_banned(
+                        middle,
+                        self.last_way(first_half),
+                        self.first_way(second_half),
+                    )
+            })
+            .min_by(|left, right| halves_weight(left).total_cmp(&halves_weight(right)))
+            .expect("both halves of a shortcut are edges of the hierarchy");
 
-        let mut best_edge_idx = None;
-        let mut best_weight = f64::INFINITY;
-
-        for edge_idx in start..end {
-            let edge = &self.graph.edges[edge_idx];
-            if edge.to == to {
-                let w = self.edge_weight(edge_idx, profile);
-                if w < best_weight {
-                    best_weight = w;
-                    best_edge_idx = Some(edge_idx);
-                }
-            }
-        }
-
-        if let Some(edge_idx) = best_edge_idx {
-            if let Some(Some(middle)) = self.shortcut_middle.get(edge_idx) {
-                // Shortcut: recursively unpack both halves
-                self.unpack_edge(from, *middle, profile, result);
-                self.unpack_edge(*middle, to, profile, result);
-            } else {
-                result.push(to);
-            }
-        } else {
-            result.push(to);
-        }
+        self.unpack_edge(first_half, profile, unpacked);
+        self.unpack_edge(second_half, profile, unpacked);
     }
 }
 
@@ -640,7 +619,6 @@ fn needs_shortcut(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route_from_path;
     use itinera_graph::{Coord, Node, TurnRestriction};
 
     fn test_graph() -> Graph {
@@ -761,10 +739,10 @@ mod tests {
 
         let result = ch.query(NodeId(0), NodeId(3), &profile);
         assert!(result.is_some());
-        let (cost, path) = result.unwrap();
-        assert!(cost > 0.0);
-        assert_eq!(*path.first().unwrap(), NodeId(0));
-        assert_eq!(*path.last().unwrap(), NodeId(3));
+        let route = result.unwrap();
+        assert!(route.duration_s > 0.0);
+        assert_eq!(*route.node_ids.first().unwrap(), 0);
+        assert_eq!(*route.node_ids.last().unwrap(), 3);
     }
 
     #[test]
@@ -773,8 +751,9 @@ mod tests {
         let profile = SpeedProfile::car();
         let ch = ContractionHierarchy::build(&g, &profile);
 
-        let result = ch.query(NodeId(1), NodeId(1), &profile);
-        assert_eq!(result, Some((0.0, vec![NodeId(1)])));
+        let route = ch.query(NodeId(1), NodeId(1), &profile).unwrap();
+        assert_eq!(route.duration_s, 0.0);
+        assert_eq!(route.node_ids, vec![1]);
     }
 
     #[test]
@@ -782,21 +761,17 @@ mod tests {
         let g = test_graph();
         let profile = SpeedProfile::car();
         let ch = ContractionHierarchy::build(&g, &profile);
-        let (cost, path) = ch.query(NodeId(0), NodeId(3), &profile).unwrap();
-        let node_ids: Vec<u32> = path.iter().map(|n| n.0).collect();
-        let route = route_from_path(&g, &node_ids, &profile, cost);
+        let route = ch.query(NodeId(0), NodeId(3), &profile).unwrap();
 
         assert!((route.distance_m - 1500.0).abs() < 1e-6);
         assert!(!route.steps.is_empty());
-        assert_eq!(route.steps.len(), node_ids.len());
+        assert_eq!(route.steps.len(), route.node_ids.len());
 
         let ped = SpeedProfile::pedestrian();
         let ch_ped = ContractionHierarchy::build(&g, &ped);
-        let (ped_cost, ped_path) = ch_ped.query(NodeId(0), NodeId(3), &ped).unwrap();
-        let ped_ids: Vec<u32> = ped_path.iter().map(|n| n.0).collect();
-        let ped_route = route_from_path(&g, &ped_ids, &ped, ped_cost);
+        let ped_route = ch_ped.query(NodeId(0), NodeId(3), &ped).unwrap();
         assert!((ped_route.distance_m - 1500.0).abs() < 1e-6);
-        let fabricated = ped_cost * 50.0 / 3.6;
+        let fabricated = ped_route.duration_s * 50.0 / 3.6;
         assert!((fabricated - ped_route.distance_m).abs() > 100.0);
         assert!(!ped_route.steps.is_empty());
     }
@@ -891,12 +866,9 @@ mod tests {
         let ch = ContractionHierarchy::build(&g, &profile);
         assert_eq!(ch.graph.restrictions.len(), 1);
 
-        let (cost, path) = ch.query(NodeId(0), NodeId(2), &profile).unwrap();
-        let node_ids: Vec<u32> = path.iter().map(|n| n.0).collect();
-        assert_eq!(node_ids, vec![0, 3, 2]);
-        assert!(!node_ids.windows(2).any(|hop| hop == [1, 2]));
-
-        let route = route_from_path(&g, &node_ids, &profile, cost);
+        let route = ch.query(NodeId(0), NodeId(2), &profile).unwrap();
+        assert_eq!(route.node_ids, vec![0, 3, 2]);
+        assert!(!route.node_ids.windows(2).any(|hop| hop == [1, 2]));
         assert!((route.distance_m - 1600.0).abs() < 1e-6);
         assert!(!route.steps.is_empty());
     }

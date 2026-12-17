@@ -2,6 +2,34 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased] - 2026-12-17
+
+### Fixed
+
+- A route was drawn as straight lines between intersections, across blocks and
+  water. It now follows the bends of each road. Left and right turns are worked
+  out from the road's shape at the junction, where a curved road used to give
+  the wrong turn.
+- Routes went the wrong way around roundabouts that have no `oneway` tag, and
+  against traffic on `oneway=-1` streets.
+- An extract with missing nodes, such as `osmium extract -s simple` writes, gave
+  routes through the wrong places and could crash an isochrone.
+- `/delivery/optimize` with `return_to_depot: false` could return a longer order
+  than the one it started from, because the trip back was counted.
+- With two roads between the same two intersections, a route could show the
+  distance and name of one road and the travel time of the other. With
+  `algorithm=ch` it could also be drawn through a banned turn.
+
+Run `itinera import` again for the roundabout, `oneway=-1` and missing node
+fixes, then `itinera preprocess`. An existing graph.bin still loads but keeps
+those faults. In the container, delete `/data/graph.bin` and restart.
+
+### Changed
+
+- `ContractionHierarchy::query` returns a `Route`. `route_from_edges` replaces
+  `route_from_path`, `way_direction` replaces `is_oneway`, `detect_maneuver`
+  takes the two edges, and `annotate_maneuvers` is removed.
+
 ## [Unreleased] - 2026-12-01
 
 ### Changed

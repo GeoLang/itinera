@@ -14,20 +14,31 @@ pub fn highway_to_road_class(highway: &str) -> u8 {
     }
 }
 
-/// Determine if a way is one-way from OSM tags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WayDirection {
+    Both,
+    Forward,
+    Backward,
+}
+
 #[must_use]
-pub fn is_oneway(tags: &[(String, String)], highway: &str) -> bool {
-    // Motorways are one-way by default
-    if highway == "motorway" || highway == "motorway_link" {
-        // Check for explicit two-way override
-        if tags.iter().any(|(k, v)| k == "oneway" && v == "no") {
-            return false;
-        }
-        return true;
+pub fn way_direction(tags: &[(String, String)], highway: &str) -> WayDirection {
+    let value_of = |key: &str| tags.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
+
+    match value_of("oneway") {
+        Some("yes" | "1" | "true") => return WayDirection::Forward,
+        Some("-1" | "reverse") => return WayDirection::Backward,
+        Some("no" | "0" | "false") => return WayDirection::Both,
+        _ => {}
     }
 
-    tags.iter()
-        .any(|(k, v)| k == "oneway" && (v == "yes" || v == "1" || v == "true"))
+    let implies_oneway = matches!(highway, "motorway" | "motorway_link")
+        || value_of("junction") == Some("roundabout");
+    if implies_oneway {
+        WayDirection::Forward
+    } else {
+        WayDirection::Both
+    }
 }
 
 /// Extract max speed from OSM tags (km/h). Returns None if not specified.
@@ -75,16 +86,52 @@ mod tests {
         }
     }
 
+    fn direction_of(tags: &[(&str, &str)], highway: &str) -> WayDirection {
+        let tags: Vec<(String, String)> = tags
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        way_direction(&tags, highway)
+    }
+
     #[test]
     fn test_oneway() {
-        let tags = vec![("oneway".to_string(), "yes".to_string())];
-        assert!(is_oneway(&tags, "primary"));
+        assert_eq!(
+            direction_of(&[("oneway", "yes")], "primary"),
+            WayDirection::Forward
+        );
+        assert_eq!(direction_of(&[], "primary"), WayDirection::Both);
+        assert_eq!(direction_of(&[], "motorway"), WayDirection::Forward);
+        assert_eq!(
+            direction_of(&[("oneway", "no")], "motorway"),
+            WayDirection::Both
+        );
+    }
 
-        let tags_no: Vec<(String, String)> = vec![];
-        assert!(!is_oneway(&tags_no, "primary"));
+    #[test]
+    fn a_roundabout_is_one_way_unless_tagged_otherwise() {
+        assert_eq!(
+            direction_of(&[("junction", "roundabout")], "primary"),
+            WayDirection::Forward
+        );
+        assert_eq!(
+            direction_of(&[("junction", "roundabout"), ("oneway", "no")], "primary"),
+            WayDirection::Both
+        );
+    }
 
-        // Motorway default
-        assert!(is_oneway(&[], "motorway"));
+    #[test]
+    fn oneway_minus_one_runs_against_the_drawn_direction() {
+        for value in ["-1", "reverse"] {
+            assert_eq!(
+                direction_of(&[("oneway", value)], "residential"),
+                WayDirection::Backward
+            );
+            assert_eq!(
+                direction_of(&[("oneway", value)], "motorway"),
+                WayDirection::Backward
+            );
+        }
     }
 
     #[test]

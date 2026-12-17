@@ -1,33 +1,25 @@
-use itinera_graph::{Graph, NodeId};
+use itinera_graph::{Edge, Graph, NodeId};
 
 use crate::route::StepManeuver;
 
-/// Determine the maneuver type based on the bearing change between two edges.
-pub fn detect_maneuver(
-    graph: &Graph,
-    prev_node: NodeId,
-    via_node: NodeId,
-    next_node: NodeId,
-) -> StepManeuver {
-    let prev_coord = match graph.node_coord(prev_node) {
-        Some(c) => c,
-        None => return StepManeuver::Continue,
-    };
-    let via_coord = match graph.node_coord(via_node) {
-        Some(c) => c,
-        None => return StepManeuver::Continue,
-    };
-    let next_coord = match graph.node_coord(next_node) {
-        Some(c) => c,
-        None => return StepManeuver::Continue,
-    };
+pub fn detect_maneuver(graph: &Graph, incoming: &Edge, outgoing: &Edge) -> StepManeuver {
+    let coord_of = |node: NodeId| graph.nodes[node.0 as usize].coord;
+    let junction = coord_of(outgoing.from);
+    let point_before = incoming
+        .geometry
+        .last()
+        .copied()
+        .unwrap_or_else(|| coord_of(incoming.from));
+    let point_after = outgoing
+        .geometry
+        .first()
+        .copied()
+        .unwrap_or_else(|| coord_of(outgoing.to));
 
-    let bearing_in = prev_coord.bearing_to(via_coord);
-    let bearing_out = via_coord.bearing_to(next_coord);
+    let bearing_in = point_before.bearing_to(junction);
+    let bearing_out = junction.bearing_to(point_after);
 
-    let turn_angle = normalize_angle(bearing_out - bearing_in);
-
-    angle_to_maneuver(turn_angle)
+    angle_to_maneuver(normalize_angle(bearing_out - bearing_in))
 }
 
 /// Normalize an angle to [-180, 180).
@@ -70,27 +62,6 @@ fn angle_to_maneuver(angle: f64) -> StepManeuver {
             StepManeuver::TurnSharpLeft
         }
     }
-}
-
-/// Build step maneuvers for a path, replacing generic Continue maneuvers
-/// with directional maneuvers based on bearing changes.
-pub fn annotate_maneuvers(graph: &Graph, path: &[u32]) -> Vec<StepManeuver> {
-    let mut maneuvers = Vec::with_capacity(path.len());
-
-    for (i, &node_id) in path.iter().enumerate() {
-        if i == 0 {
-            maneuvers.push(StepManeuver::Depart);
-        } else if i == path.len() - 1 {
-            maneuvers.push(StepManeuver::Arrive);
-        } else {
-            let prev = NodeId(path[i - 1]);
-            let via = NodeId(node_id);
-            let next = NodeId(path[i + 1]);
-            maneuvers.push(detect_maneuver(graph, prev, via, next));
-        }
-    }
-
-    maneuvers
 }
 
 #[cfg(test)]

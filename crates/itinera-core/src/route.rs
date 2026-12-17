@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
-use itinera_graph::{Coord, Graph, NodeId, SpeedProfile};
+use itinera_graph::{Coord, Edge, Graph, NodeId, SpeedProfile};
 
-use crate::maneuver::annotate_maneuvers;
+use crate::maneuver::detect_maneuver;
 
 /// A computed route with geometry and turn-by-turn instructions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,39 +57,35 @@ pub enum ForkDirection {
     Right,
 }
 
-/// Build a `Route` from an unpacked node path.
-///
-/// Distance and steps come from original graph edges. `duration_s` is the
-/// caller-supplied travel time (search cost).
-pub fn route_from_path(
+pub fn route_from_edges(
     graph: &Graph,
-    path: &[u32],
+    source: NodeId,
+    edges: &[&Edge],
     profile: &SpeedProfile,
     duration_s: f64,
 ) -> Route {
-    let geometry: Vec<_> = path
-        .iter()
-        .filter_map(|&nid| graph.node_coord(NodeId(nid)))
-        .collect();
-
-    let maneuvers = annotate_maneuvers(graph, path);
+    let mut node_ids = vec![source.0];
+    let mut geometry = vec![graph.nodes[source.0 as usize].coord];
     let mut steps = Vec::new();
     let mut total_distance = 0.0;
 
-    for (idx, window) in path.windows(2).enumerate() {
-        let from = NodeId(window[0]);
-        let to = NodeId(window[1]);
+    for (index, &edge) in edges.iter().enumerate() {
+        node_ids.push(edge.to.0);
+        geometry.extend_from_slice(&edge.geometry);
+        geometry.push(graph.nodes[edge.to.0 as usize].coord);
+        total_distance += edge.distance_m;
 
-        if let Some(edge) = edge_between(graph, from, to) {
-            total_distance += edge.distance_m;
-            let maneuver = maneuvers[idx].clone();
-            steps.push(RouteStep {
-                distance_m: edge.distance_m,
-                duration_s: graph.edge_weight(edge, profile),
-                name: edge.name.clone(),
-                maneuver,
-            });
-        }
+        let maneuver = if index == 0 {
+            StepManeuver::Depart
+        } else {
+            detect_maneuver(graph, edges[index - 1], edge)
+        };
+        steps.push(RouteStep {
+            distance_m: edge.distance_m,
+            duration_s: graph.edge_weight(edge, profile),
+            name: edge.name.clone(),
+            maneuver,
+        });
     }
 
     if let Some(last_edge_name) = steps.last().map(|step| step.name.clone()) {
@@ -104,16 +100,8 @@ pub fn route_from_path(
     Route {
         distance_m: total_distance,
         duration_s,
-        node_ids: path.to_vec(),
+        node_ids,
         geometry,
         steps,
     }
-}
-
-fn edge_between(graph: &Graph, from: NodeId, to: NodeId) -> Option<&itinera_graph::Edge> {
-    let edges = graph.outgoing_edges(from);
-    edges
-        .iter()
-        .find(|e| e.to == to && e.way_id >= 0)
-        .or_else(|| edges.iter().find(|e| e.to == to))
 }

@@ -1,10 +1,10 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use itinera_graph::{Coord, Graph, NodeId, SpeedProfile};
+use itinera_graph::{Coord, Edge, Graph, NodeId, SpeedProfile};
 
 use crate::error::RoutingError;
-use crate::route::{Route, route_from_path};
+use crate::route::{Route, route_from_edges};
 
 /// State with f-score for A*. `incoming_way` 0 means no previous way.
 #[derive(Debug, Clone)]
@@ -46,6 +46,8 @@ fn travel_time_heuristic(from: Coord, to: Coord) -> f64 {
     dist / 41.67
 }
 
+type NodeAndIncomingWay = (u32, i64);
+
 pub(crate) fn astar_search(
     graph: &Graph,
     source: NodeId,
@@ -72,9 +74,9 @@ pub(crate) fn astar_search(
         .node_coord(target)
         .ok_or(RoutingError::NodeNotFound(target.0))?;
 
-    let mut g_scores: HashMap<(u32, i64), f64> = HashMap::new();
-    let mut prev: HashMap<(u32, i64), (u32, i64)> = HashMap::new();
-    let mut settled: HashSet<(u32, i64)> = HashSet::new();
+    let mut g_scores: HashMap<NodeAndIncomingWay, f64> = HashMap::new();
+    let mut prev: HashMap<NodeAndIncomingWay, (NodeAndIncomingWay, &Edge)> = HashMap::new();
+    let mut settled: HashSet<NodeAndIncomingWay> = HashSet::new();
 
     g_scores.insert((source.0, 0), 0.0);
 
@@ -128,7 +130,7 @@ pub(crate) fn astar_search(
 
             if new_g < g_scores.get(&next_key).copied().unwrap_or(f64::INFINITY) {
                 g_scores.insert(next_key, new_g);
-                prev.insert(next_key, key);
+                prev.insert(next_key, (key, edge));
 
                 let next_coord = graph.node_coord(edge.to).unwrap_or(target_coord);
                 let h = heuristic(next_coord, target_coord);
@@ -150,21 +152,16 @@ pub(crate) fn astar_search(
         });
     };
 
-    let mut path = Vec::new();
+    let mut edges = Vec::new();
     let mut current = (target.0, arrival_way);
-    loop {
-        path.push(current.0);
-        if current.0 == source.0 {
-            break;
-        }
-        current = prev.get(&current).copied().ok_or(RoutingError::NoRoute {
-            from: format!("{source:?}"),
-            to: format!("{target:?}"),
-        })?;
+    while current.0 != source.0 {
+        let (previous, edge) = prev[&current];
+        edges.push(edge);
+        current = previous;
     }
-    path.reverse();
+    edges.reverse();
 
-    Ok(route_from_path(graph, &path, profile, duration_s))
+    Ok(route_from_edges(graph, source, &edges, profile, duration_s))
 }
 
 /// A* shortest path algorithm with haversine heuristic.
@@ -183,7 +180,7 @@ pub fn astar(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use itinera_graph::{Edge, Node};
+    use itinera_graph::Node;
 
     fn test_graph() -> Graph {
         let nodes = vec![

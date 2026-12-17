@@ -1,10 +1,11 @@
 //! Integration tests for the Itinera routing engine.
 
 use itinera_core::{
-    ContractionHierarchy, DEFAULT_CONCAVITY, StepManeuver, astar, dijkstra, isochrone,
-    route_from_path,
+    ContractionHierarchy, DEFAULT_CONCAVITY, Route, StepManeuver, astar, dijkstra, isochrone,
+    route_from_edges,
 };
 use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TurnRestriction};
+use itinera_osm::OsmImporter;
 
 /// Build a grid graph for testing:
 ///
@@ -148,10 +149,9 @@ fn test_ch_gives_same_cost_as_dijkstra() {
 
     let ch = ContractionHierarchy::build(&g, &profile);
     let d_route = dijkstra(&g, NodeId(0), NodeId(8), &profile).unwrap();
-    let ch_result = ch.query(NodeId(0), NodeId(8), &profile);
+    let ch_route = ch.query(NodeId(0), NodeId(8), &profile).unwrap();
 
-    let (ch_cost, _ch_path) = ch_result.unwrap();
-    assert!((d_route.duration_s - ch_cost).abs() < 0.1);
+    assert!((d_route.duration_s - ch_route.duration_s).abs() < 0.1);
 }
 
 #[test]
@@ -185,11 +185,23 @@ fn test_linear_route_steps() {
     assert_eq!(route.distance_m, 2000.0);
 }
 
+fn edges_along<'graph>(graph: &'graph Graph, path: &[u32]) -> Vec<&'graph Edge> {
+    path.windows(2)
+        .map(|hop| {
+            graph
+                .outgoing_edges(NodeId(hop[0]))
+                .iter()
+                .find(|edge| edge.to == NodeId(hop[1]))
+                .unwrap()
+        })
+        .collect()
+}
+
 #[test]
 fn test_route_keeps_the_last_turn_and_appends_a_zero_length_arrive_step() {
     let g = grid_3x3();
     let profile = SpeedProfile::car();
-    let route = route_from_path(&g, &[0, 1, 4], &profile, 120.0);
+    let route = route_from_edges(&g, NodeId(0), &edges_along(&g, &[0, 1, 4]), &profile, 120.0);
 
     assert_eq!(route.steps.len(), 3);
     assert!(matches!(route.steps[0].maneuver, StepManeuver::Depart));
@@ -205,7 +217,7 @@ fn test_route_keeps_the_last_turn_and_appends_a_zero_length_arrive_step() {
 fn test_one_edge_route_departs_then_arrives_on_the_same_road() {
     let g = linear_5();
     let profile = SpeedProfile::car();
-    let route = route_from_path(&g, &[0, 1], &profile, 30.0);
+    let route = route_from_edges(&g, NodeId(0), &edges_along(&g, &[0, 1]), &profile, 30.0);
 
     assert_eq!(route.steps.len(), 2);
     assert!(matches!(route.steps[0].maneuver, StepManeuver::Depart));
@@ -217,7 +229,7 @@ fn test_one_edge_route_departs_then_arrives_on_the_same_road() {
 fn test_same_node_route_has_no_steps() {
     let g = grid_3x3();
     let profile = SpeedProfile::car();
-    let route = route_from_path(&g, &[4], &profile, 0.0);
+    let route = route_from_edges(&g, NodeId(4), &[], &profile, 0.0);
 
     assert!(route.steps.is_empty());
 }
@@ -250,8 +262,8 @@ fn test_ch_serialization_roundtrip() {
     let r2 = ch2.query(NodeId(0), NodeId(4), &profile);
 
     assert_eq!(r1.is_some(), r2.is_some());
-    if let (Some((c1, _)), Some((c2, _))) = (r1, r2) {
-        assert!((c1 - c2).abs() < 0.01);
+    if let (Some(r1), Some(r2)) = (r1, r2) {
+        assert!((r1.duration_s - r2.duration_s).abs() < 0.01);
     }
 }
 
@@ -528,13 +540,11 @@ fn test_dijkstra_and_astar_avoid_banned_left_turn() {
 }
 
 #[test]
-fn test_ch_route_from_path_uses_edge_lengths() {
+fn test_ch_route_uses_edge_lengths() {
     let g = linear_5();
     let profile = SpeedProfile::car();
     let ch = ContractionHierarchy::build(&g, &profile);
-    let (cost, path) = ch.query(NodeId(0), NodeId(4), &profile).unwrap();
-    let node_ids: Vec<u32> = path.iter().map(|n| n.0).collect();
-    let route = route_from_path(&g, &node_ids, &profile, cost);
+    let route = ch.query(NodeId(0), NodeId(4), &profile).unwrap();
 
     assert!((route.distance_m - 2000.0).abs() < 1e-6);
     assert_eq!(route.steps.len(), 5);
@@ -545,9 +555,9 @@ fn test_ch_same_node_query() {
     let g = grid_3x3();
     let profile = SpeedProfile::car();
     let ch = ContractionHierarchy::build(&g, &profile);
-    let (cost, path) = ch.query(NodeId(4), NodeId(4), &profile).unwrap();
-    assert_eq!(cost, 0.0);
-    assert_eq!(path, vec![NodeId(4)]);
+    let route = ch.query(NodeId(4), NodeId(4), &profile).unwrap();
+    assert_eq!(route.duration_s, 0.0);
+    assert_eq!(route.node_ids, vec![4]);
 }
 
 #[test]
@@ -559,4 +569,138 @@ fn test_edge_weight_zero_speed() {
     let edge = &g.outgoing_edges(NodeId(0))[0];
     let weight = g.edge_weight(edge, &profile);
     assert_eq!(weight, f64::INFINITY);
+}
+
+fn route_with_each_algorithm(graph: &Graph, from: NodeId, to: NodeId) -> [Route; 3] {
+    let profile = SpeedProfile::car();
+    let hierarchy = ContractionHierarchy::build(graph, &profile);
+    [
+        dijkstra(graph, from, to, &profile).unwrap(),
+        astar(graph, from, to, &profile).unwrap(),
+        hierarchy.query(from, to, &profile).unwrap(),
+    ]
+}
+
+const BENT_ROADS: &str = r#"<osm version="0.6">
+  <node id="1" lat="48.00" lon="2.00"/>
+  <node id="2" lat="47.99" lon="2.01"/>
+  <node id="3" lat="48.00" lon="2.01"/>
+  <node id="4" lat="48.00" lon="2.02"/>
+  <node id="5" lat="48.01" lon="2.02"/>
+  <node id="6" lat="48.00" lon="2.03"/>
+  <way id="100">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <nd ref="3"/>
+    <tag k="highway" v="tertiary"/>
+  </way>
+  <way id="101">
+    <nd ref="3"/>
+    <nd ref="4"/>
+    <tag k="highway" v="tertiary"/>
+  </way>
+  <way id="102">
+    <nd ref="4"/>
+    <nd ref="5"/>
+    <nd ref="6"/>
+    <tag k="highway" v="tertiary"/>
+  </way>
+</osm>"#;
+
+#[test]
+fn a_route_follows_the_bends_of_a_two_way_road_in_both_directions() {
+    let mut importer = OsmImporter::new();
+    importer.parse_xml(BENT_ROADS.as_bytes()).unwrap();
+    let (graph, _) = importer.build_graph().unwrap();
+    let eastward = vec![
+        Coord::new(48.00, 2.00),
+        Coord::new(47.99, 2.01),
+        Coord::new(48.00, 2.01),
+        Coord::new(48.00, 2.02),
+        Coord::new(48.01, 2.02),
+        Coord::new(48.00, 2.03),
+    ];
+    let westward: Vec<Coord> = eastward.iter().rev().copied().collect();
+
+    for expected in [eastward, westward] {
+        let from = graph.nearest_node(expected[0]).unwrap();
+        let to = graph.nearest_node(expected[5]).unwrap();
+        for route in route_with_each_algorithm(&graph, from, to) {
+            assert_eq!(route.geometry, expected);
+
+            let drawn_length: f64 = route
+                .geometry
+                .windows(2)
+                .map(|pair| pair[0].distance_to(pair[1]))
+                .sum();
+            assert!((drawn_length - route.distance_m).abs() < 1e-6);
+
+            // node to node every junction is straight on, the bends make each a right angle
+            let maneuvers: Vec<String> = route
+                .steps
+                .iter()
+                .map(|step| format!("{:?}", step.maneuver))
+                .collect();
+            assert_eq!(maneuvers, ["Depart", "TurnRight", "TurnLeft", "Arrive"]);
+        }
+    }
+}
+
+fn parallel_roads() -> Graph {
+    let node = |id: u32, lon: f64| Node {
+        id: NodeId(id),
+        coord: Coord::new(48.0, lon),
+        osm_id: i64::from(id) + 1,
+        ch_level: 0,
+    };
+    let edge = |from: u32, to: u32, way_id: i64, road_class: u8, bend: Coord, name: &str| Edge {
+        from: NodeId(from),
+        to: NodeId(to),
+        distance_m: 1000.0 + way_id as f64,
+        duration_s: 0.0,
+        way_id,
+        road_class,
+        oneway: true,
+        name: Some(name.to_string()),
+        geometry: vec![bend],
+    };
+    Graph::build(
+        vec![node(0, 2.00), node(1, 2.01), node(2, 2.02)],
+        vec![
+            edge(0, 1, 1, 7, Coord::new(48.001, 2.005), "Village Street"),
+            edge(0, 1, 2, 3, Coord::new(47.999, 2.005), "Bypass"),
+            edge(1, 2, 3, 5, Coord::new(48.001, 2.015), "Main Road"),
+        ],
+    )
+}
+
+fn assert_first_road(graph: &Graph, name: &str, distance_m: f64, bend: Coord) {
+    for route in route_with_each_algorithm(graph, NodeId(0), NodeId(2)) {
+        assert_eq!(route.steps[0].name.as_deref(), Some(name));
+        assert_eq!(route.steps[0].distance_m, distance_m);
+        assert_eq!(route.geometry[1], bend);
+        assert_eq!(route.distance_m, distance_m + 1003.0);
+        let step_seconds: f64 = route.steps.iter().map(|step| step.duration_s).sum();
+        assert!((step_seconds - route.duration_s).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn a_route_over_the_faster_of_two_parallel_roads_describes_that_road() {
+    let graph = parallel_roads();
+
+    assert_first_road(&graph, "Bypass", 1002.0, Coord::new(47.999, 2.005));
+}
+
+#[test]
+fn a_turn_ban_after_the_faster_parallel_road_moves_the_whole_route_to_the_slower_one() {
+    let mut graph = parallel_roads();
+    graph.restrictions.push(TurnRestriction {
+        via_node: NodeId(1),
+        from_way: 2,
+        to_way: 3,
+        restriction_type: itinera_graph::turn::RestrictionType::No,
+    });
+
+    assert_first_road(&graph, "Village Street", 1001.0, Coord::new(48.001, 2.005));
 }
