@@ -6,7 +6,7 @@ use itinera_graph::{Edge, Graph, NodeId, SavedFile, SavedFileError, SpeedProfile
 use crate::route::{Route, route_from_edges};
 
 const CH_FILE: SavedFile = SavedFile {
-    magic: "itinera-ch-v2",
+    magic: "itinera-ch-v3",
     rebuild_command: "itinera preprocess",
 };
 

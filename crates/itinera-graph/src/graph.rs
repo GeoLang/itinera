@@ -12,7 +12,7 @@ use crate::{
 type IndexedPoint = GeomWithData<[f64; 2], u32>;
 
 const GRAPH_FILE: SavedFile = SavedFile {
-    magic: "itinera-graph-v2",
+    magic: "itinera-graph-v3",
     rebuild_command: "itinera import",
 };
 

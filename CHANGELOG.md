@@ -20,9 +20,10 @@ All notable changes to this project will be documented in this file.
   distance and name of one road and the travel time of the other. With
   `algorithm=ch` it could also be drawn through a banned turn.
 
-Run `itinera import` again for the roundabout, `oneway=-1` and missing node
-fixes, then `itinera preprocess`. An existing graph.bin still loads but keeps
-those faults. In the container, delete `/data/graph.bin` and restart.
+Run `itinera import` again, then `itinera preprocess`. Files written before this
+version have the roundabout, `oneway=-1` and missing node faults, so they are
+refused with an error that gives the command. In the container, delete
+`/data/graph.bin` and restart.
 
 ### Changed
 
