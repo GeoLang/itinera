@@ -188,25 +188,21 @@ mod tests {
                 id: NodeId(0),
                 coord: Coord::new(0.0, 0.0),
                 osm_id: 1,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(1),
                 coord: Coord::new(0.0, 1.0),
                 osm_id: 2,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(2),
                 coord: Coord::new(1.0, 0.0),
                 osm_id: 3,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(3),
                 coord: Coord::new(1.0, 1.0),
                 osm_id: 4,
-                ch_level: 0,
             },
         ];
 
@@ -282,25 +278,21 @@ mod tests {
                 id: NodeId(0),
                 coord: Coord::new(0.0, 0.0),
                 osm_id: 1,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(1),
                 coord: Coord::new(0.0, 1.0),
                 osm_id: 2,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(2),
                 coord: Coord::new(0.0, 2.0),
                 osm_id: 3,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(3),
                 coord: Coord::new(1.0, 1.0),
                 osm_id: 4,
-                ch_level: 0,
             },
         ];
         let edges = vec![

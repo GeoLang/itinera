@@ -27,7 +27,6 @@ fn grid_3x3() -> Graph {
                 id: NodeId(id),
                 coord: Coord::new(48.0 + row as f64 * 0.01, 2.0 + col as f64 * 0.01),
                 osm_id: id as i64 + 100,
-                ch_level: 0,
             });
         }
     }
@@ -88,7 +87,6 @@ fn linear_5() -> Graph {
             id: NodeId(i),
             coord: Coord::new(48.0 + i as f64 * 0.01, 2.0),
             osm_id: i as i64,
-            ch_level: 0,
         })
         .collect();
 
@@ -277,6 +275,21 @@ fn a_graph_file_is_not_read_as_a_contraction_hierarchy() {
 }
 
 #[test]
+fn version_3_files_are_refused_with_the_rebuild_command() {
+    let graph_error = Graph::from_bytes(b"itinera-graph-v3").unwrap_err();
+    let hierarchy_error = ContractionHierarchy::from_bytes(b"itinera-ch-v3").unwrap_err();
+
+    assert!(
+        graph_error.to_string().contains("itinera import"),
+        "{graph_error}"
+    );
+    assert!(
+        hierarchy_error.to_string().contains("itinera preprocess"),
+        "{hierarchy_error}"
+    );
+}
+
+#[test]
 fn test_nearest_node() {
     let g = grid_3x3();
     let nearest = g.nearest_node(Coord::new(48.0101, 2.0099)).unwrap();
@@ -310,19 +323,16 @@ fn test_bicycle_avoids_motorway() {
             id: NodeId(0),
             coord: Coord::new(0.0, 0.0),
             osm_id: 1,
-            ch_level: 0,
         },
         Node {
             id: NodeId(1),
             coord: Coord::new(0.0, 1.0),
             osm_id: 2,
-            ch_level: 0,
         },
         Node {
             id: NodeId(2),
             coord: Coord::new(1.0, 0.5),
             osm_id: 3,
-            ch_level: 0,
         },
     ];
     let edges = vec![
@@ -374,13 +384,11 @@ fn test_no_route_disconnected() {
             id: NodeId(0),
             coord: Coord::new(0.0, 0.0),
             osm_id: 1,
-            ch_level: 0,
         },
         Node {
             id: NodeId(1),
             coord: Coord::new(1.0, 1.0),
             osm_id: 2,
-            ch_level: 0,
         },
     ];
     let g = Graph::build(nodes, Vec::new());
@@ -448,25 +456,21 @@ fn banned_left_junction() -> Graph {
             id: NodeId(0),
             coord: Coord::new(0.0, 0.0),
             osm_id: 1,
-            ch_level: 0,
         },
         Node {
             id: NodeId(1),
             coord: Coord::new(0.0, 1.0),
             osm_id: 2,
-            ch_level: 0,
         },
         Node {
             id: NodeId(2),
             coord: Coord::new(0.0, 2.0),
             osm_id: 3,
-            ch_level: 0,
         },
         Node {
             id: NodeId(3),
             coord: Coord::new(1.0, 1.0),
             osm_id: 4,
-            ch_level: 0,
         },
     ];
     let edges = vec![
@@ -651,7 +655,6 @@ fn parallel_roads() -> Graph {
         id: NodeId(id),
         coord: Coord::new(48.0, lon),
         osm_id: i64::from(id) + 1,
-        ch_level: 0,
     };
     let edge = |from: u32, to: u32, way_id: i64, road_class: u8, bend: Coord, name: &str| Edge {
         from: NodeId(from),

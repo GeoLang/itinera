@@ -18,7 +18,6 @@ fn node(id: u32, lat: f64, lon: f64) -> Node {
         id: NodeId(id),
         coord: Coord::new(lat, lon),
         osm_id: i64::from(id) + 100,
-        ch_level: 0,
     }
 }
 

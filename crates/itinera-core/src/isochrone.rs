@@ -170,7 +170,6 @@ mod tests {
                 id: NodeId(i as u32),
                 coord: Coord::new(row as f64 * 0.01, col as f64 * 0.01),
                 osm_id: i as i64,
-                ch_level: 0,
             });
         }
 
@@ -228,7 +227,6 @@ mod tests {
                 id: NodeId(i as u32),
                 coord: Coord::new(f64::from(y) * CELL_DEGREES, f64::from(x) * CELL_DEGREES),
                 osm_id: i as i64,
-                ch_level: 0,
             })
             .collect();
 

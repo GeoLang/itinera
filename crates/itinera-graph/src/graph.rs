@@ -12,7 +12,7 @@ use crate::{
 type IndexedPoint = GeomWithData<[f64; 2], u32>;
 
 const GRAPH_FILE: SavedFile = SavedFile {
-    magic: "itinera-graph-v3",
+    magic: "itinera-graph-v4",
     rebuild_command: "itinera import",
 };
 
@@ -352,19 +352,16 @@ mod tests {
                 id: NodeId(0),
                 coord: Coord::new(48.8566, 2.3522), // Paris
                 osm_id: 1,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(1),
                 coord: Coord::new(48.8606, 2.3376), // Louvre
                 osm_id: 2,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(2),
                 coord: Coord::new(48.8738, 2.2950), // Arc de Triomphe
                 osm_id: 3,
-                ch_level: 0,
             },
         ];
 

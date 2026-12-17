@@ -190,7 +190,6 @@ impl OsmImporter {
                     id: NodeId(id),
                     coord,
                     osm_id,
-                    ch_level: 0,
                 });
             }
         }

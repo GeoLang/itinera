@@ -6,7 +6,7 @@ use itinera_graph::{Edge, Graph, NodeId, SavedFile, SavedFileError, SpeedProfile
 use crate::route::{Route, route_from_edges};
 
 const CH_FILE: SavedFile = SavedFile {
-    magic: "itinera-ch-v3",
+    magic: "itinera-ch-v4",
     rebuild_command: "itinera preprocess",
 };
 
@@ -25,10 +25,9 @@ struct Neighbour {
 /// edges going "upward" in the hierarchy.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ContractionHierarchy {
-    /// The augmented graph with shortcut edges and CH levels set.
+    /// The augmented graph with shortcut edges.
     pub graph: Graph,
-    /// Node ordering (`node_order[i]` = the i-th node to be contracted).
-    pub node_order: Vec<NodeId>,
+    pub node_levels: Vec<usize>,
     /// For each edge in the augmented graph, the middle node if it's a shortcut.
     pub shortcut_middle: Vec<Option<NodeId>>,
     /// First original way on this edge (or shortcut unpacking).
@@ -67,6 +66,14 @@ impl Ord for CHState {
     }
 }
 
+fn node_levels(node_count: usize, contraction_order: &[usize]) -> Vec<usize> {
+    let mut levels = vec![contraction_order.len(); node_count];
+    for (level, &node_idx) in contraction_order.iter().enumerate() {
+        levels[node_idx] = level;
+    }
+    levels
+}
+
 impl ContractionHierarchy {
     pub fn to_bytes(&self) -> Vec<u8> {
         CH_FILE.encode(self)
@@ -85,7 +92,7 @@ impl ContractionHierarchy {
         let mut nodes = graph.nodes.clone();
         let mut edges = graph.edges.clone();
         let mut contracted = vec![false; n];
-        let mut node_order = Vec::with_capacity(n);
+        let mut contraction_order = Vec::with_capacity(n);
         let mut shortcut_middle: Vec<Option<NodeId>> = vec![None; edges.len()];
         let mut first_ways: Vec<i64> = edges.iter().map(|e| e.way_id).collect();
         let mut last_ways: Vec<i64> = first_ways.clone();
@@ -111,17 +118,29 @@ impl ContractionHierarchy {
             }
         }
 
+        // routes can loop back to a junction to get around a turn ban, contracting it drops the loop
+        let mut has_turn_ban = vec![false; n];
+        for restriction in &graph.restrictions {
+            has_turn_ban[restriction.via_node.0 as usize] = true;
+        }
+
         // Contract nodes in order of priority
-        for level in 0..n {
+        loop {
             let mut best_node = None;
             let mut best_priority = i64::MAX;
 
             for node_idx in 0..n {
-                if contracted[node_idx] {
+                if contracted[node_idx] || has_turn_ban[node_idx] {
                     continue;
                 }
-                let shortcuts =
-                    count_shortcuts_needed(node_idx, &out_adj, &in_adj, &contracted, graph);
+                let shortcuts = count_shortcuts_needed(
+                    node_idx,
+                    &out_adj,
+                    &in_adj,
+                    &contracted,
+                    &has_turn_ban,
+                    graph,
+                );
                 let in_degree = in_adj[node_idx]
                     .iter()
                     .filter(|nb| !contracted[nb.node.0 as usize])
@@ -141,8 +160,7 @@ impl ContractionHierarchy {
             let Some(v) = best_node else { break };
 
             contracted[v] = true;
-            nodes[v].ch_level = level as u16;
-            node_order.push(NodeId(v as u32));
+            contraction_order.push(v);
 
             let incoming: Vec<_> = in_adj[v]
                 .iter()
@@ -157,23 +175,12 @@ impl ContractionHierarchy {
 
             for uv in &incoming {
                 for vw in &outgoing {
-                    if uv.node == vw.node {
-                        continue;
-                    }
                     if graph.turn_is_banned(NodeId(v as u32), uv.last_way, vw.first_way) {
                         continue;
                     }
                     let shortcut_cost = uv.weight + vw.weight;
 
-                    if needs_shortcut(
-                        uv.node,
-                        vw.node,
-                        shortcut_cost,
-                        v,
-                        &out_adj,
-                        &contracted,
-                        graph,
-                    ) {
+                    if needs_shortcut(uv, vw, v, &out_adj, &contracted, &has_turn_ban, graph) {
                         let sc_distance = shortcut_cost * 50.0 / 3.6;
                         edges.push(Edge {
                             from: uv.node,
@@ -233,7 +240,7 @@ impl ContractionHierarchy {
 
         Self {
             graph: augmented,
-            node_order,
+            node_levels: node_levels(n, &contraction_order),
             shortcut_middle: sorted_middle,
             shortcut_first_way: sorted_first,
             shortcut_last_way: sorted_last,
@@ -329,13 +336,13 @@ impl ContractionHierarchy {
                         }
                     }
 
-                    let node_level = self.graph.nodes[node_idx].ch_level;
+                    let node_level = self.node_levels[node_idx];
                     let start = self.graph.offsets[node_idx] as usize;
                     let end = self.graph.offsets[node_idx + 1] as usize;
                     for edge_idx in start..end {
                         let edge = &self.graph.edges[edge_idx];
                         let to_idx = edge.to.0 as usize;
-                        if to_idx < n && self.graph.nodes[to_idx].ch_level >= node_level {
+                        if to_idx < n && self.node_levels[to_idx] >= node_level {
                             if self
                                 .graph
                                 .turn_is_banned(node, way, self.first_way(edge_idx))
@@ -384,13 +391,13 @@ impl ContractionHierarchy {
                         }
                     }
 
-                    let node_level = self.graph.nodes[node_idx].ch_level;
+                    let node_level = self.node_levels[node_idx];
                     let rev_start = self.graph.rev_offsets[node_idx] as usize;
                     let rev_end = self.graph.rev_offsets[node_idx + 1] as usize;
                     for &ei in &self.graph.rev_edge_indices[rev_start..rev_end] {
                         let edge = &self.graph.edges[ei as usize];
                         let from_idx = edge.from.0 as usize;
-                        if from_idx < n && self.graph.nodes[from_idx].ch_level >= node_level {
+                        if from_idx < n && self.node_levels[from_idx] >= node_level {
                             if self
                                 .graph
                                 .turn_is_banned(node, self.last_way(ei as usize), way)
@@ -511,6 +518,7 @@ fn count_shortcuts_needed(
     out_adj: &[Vec<Neighbour>],
     in_adj: &[Vec<Neighbour>],
     contracted: &[bool],
+    has_turn_ban: &[bool],
     graph: &Graph,
 ) -> i64 {
     let incoming: Vec<_> = in_adj[v]
@@ -525,22 +533,10 @@ fn count_shortcuts_needed(
     let mut count = 0i64;
     for uv in &incoming {
         for vw in &outgoing {
-            if uv.node == vw.node {
-                continue;
-            }
             if graph.turn_is_banned(NodeId(v as u32), uv.last_way, vw.first_way) {
                 continue;
             }
-            let shortcut_cost = uv.weight + vw.weight;
-            if needs_shortcut(
-                uv.node,
-                vw.node,
-                shortcut_cost,
-                v,
-                out_adj,
-                contracted,
-                graph,
-            ) {
+            if needs_shortcut(uv, vw, v, out_adj, contracted, has_turn_ban, graph) {
                 count += 1;
             }
         }
@@ -549,14 +545,16 @@ fn count_shortcuts_needed(
 }
 
 fn needs_shortcut(
-    u: NodeId,
-    w: NodeId,
-    shortcut_cost: f64,
+    uv: &Neighbour,
+    vw: &Neighbour,
     v: usize,
     out_adj: &[Vec<Neighbour>],
     contracted: &[bool],
+    has_turn_ban: &[bool],
     graph: &Graph,
 ) -> bool {
+    let (u, w) = (uv.node, vw.node);
+    let shortcut_cost = uv.weight + vw.weight;
     let n = out_adj.len();
     let mut dist: HashMap<(u32, i64), f64> = HashMap::new();
     let mut heap = BinaryHeap::new();
@@ -572,7 +570,9 @@ fn needs_shortcut(
     let mut settled = 0;
 
     while let Some(CHState { cost, node, way }) = heap.pop() {
-        if node == w && cost <= shortcut_cost {
+        // turn bans apply to one arriving road, so a path ending on another road can be undrivable
+        let next_turn_matches = !has_turn_ban[w.0 as usize] || way == vw.last_way;
+        if node == w && cost <= shortcut_cost && next_turn_matches {
             return false;
         }
 
@@ -596,6 +596,10 @@ fn needs_shortcut(
                 continue;
             }
             if graph.turn_is_banned(node, way, nb.first_way) {
+                continue;
+            }
+            let leaves_start = way == 0;
+            if leaves_start && has_turn_ban[u.0 as usize] && nb.first_way != uv.first_way {
                 continue;
             }
             let new_cost = cost + nb.weight;
@@ -627,25 +631,21 @@ mod tests {
                 id: NodeId(0),
                 coord: Coord::new(0.0, 0.0),
                 osm_id: 1,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(1),
                 coord: Coord::new(0.0, 1.0),
                 osm_id: 2,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(2),
                 coord: Coord::new(0.0, 2.0),
                 osm_id: 3,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(3),
                 coord: Coord::new(0.0, 3.0),
                 osm_id: 4,
-                ch_level: 0,
             },
         ];
 
@@ -728,7 +728,9 @@ mod tests {
         let ch = ContractionHierarchy::build(&g, &profile);
         assert_eq!(ch.graph.num_nodes(), 4);
         assert!(ch.graph.num_edges() >= 6);
-        assert_eq!(ch.node_order.len(), 4);
+        let mut levels = ch.node_levels.clone();
+        levels.sort_unstable();
+        assert_eq!(levels, [0, 1, 2, 3]);
     }
 
     #[test]
@@ -776,31 +778,70 @@ mod tests {
         assert!(!ped_route.steps.is_empty());
     }
 
+    #[test]
+    fn a_query_climbs_through_levels_past_65535() {
+        const NODE_COUNT: u32 = 65_540;
+        let nodes = (0..NODE_COUNT)
+            .map(|id| Node {
+                id: NodeId(id),
+                coord: Coord::new(0.0, f64::from(id) * 0.001),
+                osm_id: i64::from(id) + 1,
+            })
+            .collect();
+        let edges = (1..NODE_COUNT)
+            .map(|id| Edge {
+                from: NodeId(id - 1),
+                to: NodeId(id),
+                distance_m: 100.0,
+                duration_s: 0.0,
+                way_id: 1,
+                road_class: 5,
+                oneway: true,
+                name: None,
+                geometry: vec![],
+            })
+            .collect();
+        let graph = Graph::build(nodes, edges);
+        let edge_count = graph.num_edges();
+        // contracting a one-way road from its start adds no shortcut
+        let contraction_order: Vec<usize> = (0..graph.num_nodes()).collect();
+        let hierarchy = ContractionHierarchy {
+            node_levels: node_levels(graph.num_nodes(), &contraction_order),
+            shortcut_middle: vec![None; edge_count],
+            shortcut_first_way: vec![1; edge_count],
+            shortcut_last_way: vec![1; edge_count],
+            graph,
+        };
+
+        let route = hierarchy
+            .query(NodeId(65_530), NodeId(65_539), &SpeedProfile::car())
+            .unwrap();
+
+        assert_eq!(route.node_ids, (65_530..=65_539).collect::<Vec<u32>>());
+        assert_eq!(route.distance_m, 900.0);
+    }
+
     fn banned_left_graph() -> Graph {
         let nodes = vec![
             Node {
                 id: NodeId(0),
                 coord: Coord::new(0.0, 0.0),
                 osm_id: 1,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(1),
                 coord: Coord::new(0.0, 1.0),
                 osm_id: 2,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(2),
                 coord: Coord::new(0.0, 2.0),
                 osm_id: 3,
-                ch_level: 0,
             },
             Node {
                 id: NodeId(3),
                 coord: Coord::new(1.0, 1.0),
                 osm_id: 4,
-                ch_level: 0,
             },
         ];
         let edges = vec![

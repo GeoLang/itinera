@@ -13,6 +13,4 @@ pub struct Node {
     pub coord: Coord,
     /// OSM node ID (for debugging / snapping).
     pub osm_id: i64,
-    /// Contraction hierarchy level (0 = not contracted).
-    pub ch_level: u16,
 }

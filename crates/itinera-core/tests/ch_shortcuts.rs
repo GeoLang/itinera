@@ -3,7 +3,7 @@
 //! A grid of identical streets gives every turn an equal-cost detour, so contraction adds no
 //! shortcut and a query never has to traverse one. These grids vary class and length so it does.
 
-use itinera_core::{ContractionHierarchy, dijkstra};
+use itinera_core::{ContractionHierarchy, Route, dijkstra};
 use itinera_graph::turn::RestrictionType;
 use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TurnRestriction};
 
@@ -28,7 +28,6 @@ fn varied_grid(side: u32) -> Graph {
                 id: NodeId(id),
                 coord: Coord::new(f64::from(row) * CELL_DEGREES, f64::from(col) * CELL_DEGREES),
                 osm_id: i64::from(id) + 1,
-                ch_level: 0,
             });
         }
     }
@@ -206,17 +205,16 @@ fn a_ch_route_over_shortcuts_is_drawn_through_the_bends_of_the_roads_under_them(
     }
 }
 
-#[test]
-fn a_ch_route_takes_the_direct_road_when_the_turn_onto_the_faster_shortcut_is_banned() {
-    const DIRECT_WAY: i64 = 20;
-    const DETOUR_WAY: i64 = 21;
-    let node = |id: u32| Node {
+fn node(id: u32) -> Node {
+    Node {
         id: NodeId(id),
         coord: Coord::new(0.0, f64::from(id) * CELL_DEGREES),
         osm_id: i64::from(id) + 1,
-        ch_level: 0,
-    };
-    let edge = |from: u32, to: u32, way_id: i64, distance_m: f64| Edge {
+    }
+}
+
+fn edge(from: u32, to: u32, way_id: i64, distance_m: f64) -> Edge {
+    Edge {
         from: NodeId(from),
         to: NodeId(to),
         distance_m,
@@ -224,9 +222,15 @@ fn a_ch_route_takes_the_direct_road_when_the_turn_onto_the_faster_shortcut_is_ba
         way_id,
         road_class: TERTIARY_CLASS,
         oneway: true,
-        name: None,
+        name: Some(way_id.to_string()),
         geometry: Vec::new(),
-    };
+    }
+}
+
+#[test]
+fn a_ch_route_takes_the_direct_road_when_the_turn_onto_the_faster_shortcut_is_banned() {
+    const DIRECT_WAY: i64 = 20;
+    const DETOUR_WAY: i64 = 21;
     let mut graph = Graph::build(
         (0..9).map(node).collect(),
         vec![
@@ -250,7 +254,7 @@ fn a_ch_route_takes_the_direct_road_when_the_turn_onto_the_faster_shortcut_is_ba
     });
     let profile = SpeedProfile::car();
     let hierarchy = ContractionHierarchy::build(&graph, &profile);
-    assert_eq!(hierarchy.node_order[0], NodeId(0));
+    assert_eq!(hierarchy.node_levels[0], 0);
 
     let banned = hierarchy.query(NodeId(3), NodeId(6), &profile).unwrap();
     assert_eq!(banned.node_ids, vec![3, 1, 2, 6]);
@@ -259,4 +263,161 @@ fn a_ch_route_takes_the_direct_road_when_the_turn_onto_the_faster_shortcut_is_ba
     let allowed = hierarchy.query(NodeId(4), NodeId(6), &profile).unwrap();
     assert_eq!(allowed.node_ids, vec![4, 1, 0, 2, 6]);
     assert_eq!(allowed.distance_m, 4000.0);
+}
+
+#[test]
+fn a_ch_route_takes_the_longer_road_when_the_turn_onto_the_shorter_one_is_banned() {
+    const SHORTER_WAY: i64 = 4;
+    let mut graph = Graph::build(
+        (0..4).map(node).collect(),
+        vec![
+            edge(3, 1, 1, 1000.0),
+            edge(1, 0, 2, 1000.0),
+            edge(0, 2, 3, 1000.0),
+            edge(1, 2, SHORTER_WAY, 500.0),
+        ],
+    );
+    graph.restrictions.push(TurnRestriction {
+        via_node: NodeId(1),
+        from_way: 1,
+        to_way: SHORTER_WAY,
+        restriction_type: RestrictionType::No,
+    });
+    let profile = SpeedProfile::car();
+    let hierarchy = ContractionHierarchy::build(&graph, &profile);
+
+    let route = hierarchy.query(NodeId(3), NodeId(2), &profile).unwrap();
+
+    assert_eq!(route.node_ids, vec![3, 1, 0, 2]);
+    assert_eq!(route.distance_m, 3000.0);
+}
+
+#[test]
+fn a_ch_route_turns_around_at_the_next_junction_to_get_past_a_banned_turn() {
+    let mut graph = Graph::build(
+        (0..4).map(node).collect(),
+        vec![
+            edge(1, 2, 1, 1000.0),
+            edge(2, 3, 2, 1000.0),
+            edge(2, 0, 3, 500.0),
+            edge(0, 2, 3, 500.0),
+        ],
+    );
+    graph.restrictions.push(TurnRestriction {
+        via_node: NodeId(2),
+        from_way: 1,
+        to_way: 2,
+        restriction_type: RestrictionType::No,
+    });
+    let profile = SpeedProfile::car();
+    let hierarchy = ContractionHierarchy::build(&graph, &profile);
+
+    let route = hierarchy.query(NodeId(1), NodeId(3), &profile).unwrap();
+
+    assert_eq!(route.node_ids, vec![1, 2, 0, 2, 3]);
+    assert_eq!(route.distance_m, 3000.0);
+}
+
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    fn below(&mut self, limit: u32) -> u32 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut mixed = self.state;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        ((mixed ^ (mixed >> 31)) % u64::from(limit)) as u32
+    }
+}
+
+fn random_graph_with_turn_bans(random: &mut SplitMix64) -> Graph {
+    let node_count = 4 + random.below(6);
+    let mut edges = Vec::new();
+    for _ in 0..2 * node_count {
+        let from = random.below(node_count);
+        let to = random.below(node_count);
+        let way_id = i64::from(1 + random.below(node_count));
+        let distance_m = f64::from(100 + random.below(900));
+        edges.push(edge(from, to, way_id, distance_m));
+        let is_one_way = random.below(3) == 0;
+        if !is_one_way {
+            edges.push(edge(to, from, way_id, distance_m));
+        }
+    }
+    let mut graph = Graph::build((0..node_count).map(node).collect(), edges);
+
+    for _ in 0..node_count {
+        let arriving = &graph.edges[random.below(graph.num_edges() as u32) as usize];
+        let leaving = graph.outgoing_edges(arriving.to);
+        if leaving.is_empty() {
+            continue;
+        }
+        let restriction = TurnRestriction {
+            via_node: arriving.to,
+            from_way: arriving.way_id,
+            to_way: leaving[random.below(leaving.len() as u32) as usize].way_id,
+            restriction_type: if random.below(4) == 0 {
+                RestrictionType::Only
+            } else {
+                RestrictionType::No
+            },
+        };
+        graph.restrictions.push(restriction);
+    }
+    graph
+}
+
+fn assert_makes_no_banned_turn(graph: &Graph, route: &Route, context: &str) {
+    let way_ids: Vec<i64> = route
+        .steps
+        .iter()
+        .map(|step| step.name.as_deref().unwrap().parse().unwrap())
+        .collect();
+    let [_, junctions @ .., _] = route.node_ids.as_slice() else {
+        return;
+    };
+    for (ways, &junction) in way_ids.windows(2).zip(junctions) {
+        assert!(
+            !graph.turn_is_banned(NodeId(junction), ways[0], ways[1]),
+            "{context}: banned turn from way {} to way {} at {junction}",
+            ways[0],
+            ways[1]
+        );
+    }
+}
+
+#[test]
+fn ch_query_matches_dijkstra_on_random_graphs_with_turn_bans_and_one_way_roads() {
+    let profile = SpeedProfile::car();
+    let mut random = SplitMix64 { state: 1 };
+    for graph_number in 0..300 {
+        let graph = random_graph_with_turn_bans(&mut random);
+        let hierarchy = ContractionHierarchy::build(&graph, &profile);
+
+        let node_count = graph.num_nodes() as u32;
+        for from in 0..node_count {
+            for to in 0..node_count {
+                let context = format!("graph {graph_number}, {from} -> {to}");
+                let expected = dijkstra(&graph, NodeId(from), NodeId(to), &profile).ok();
+                let found = hierarchy.query(NodeId(from), NodeId(to), &profile);
+                assert_eq!(found.is_some(), expected.is_some(), "{context}");
+                let (Some(route), Some(expected)) = (found, expected) else {
+                    continue;
+                };
+
+                assert!(
+                    (route.duration_s - expected.duration_s).abs() < 1e-6,
+                    "{context}: ch {} but dijkstra {}",
+                    route.duration_s,
+                    expected.duration_s
+                );
+                let driven_s: f64 = route.steps.iter().map(|step| step.duration_s).sum();
+                assert!((driven_s - route.duration_s).abs() < 1e-6, "{context}");
+                assert_eq!(*route.node_ids.last().unwrap(), to, "{context}");
+                assert_makes_no_banned_turn(&graph, &route, &context);
+            }
+        }
+    }
 }

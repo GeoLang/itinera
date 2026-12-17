@@ -75,7 +75,6 @@ fn grid_parts(side: u32, style: GridStyle) -> (Vec<Node>, Vec<Edge>) {
                 id: NodeId(id),
                 coord: Coord::new(f64::from(row) * CELL_DEGREES, f64::from(col) * CELL_DEGREES),
                 osm_id: i64::from(id) + 1,
-                ch_level: 0,
             });
         }
     }

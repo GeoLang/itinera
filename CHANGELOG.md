@@ -19,6 +19,12 @@ All notable changes to this project will be documented in this file.
 - With two roads between the same two intersections, a route could show the
   distance and name of one road and the travel time of the other. With
   `algorithm=ch` it could also be drawn through a banned turn.
+- Near a banned turn, `algorithm=ch` could return a longer route than `dijkstra`,
+  or no route. It now returns the same travel time. Junctions with a turn ban get
+  no shortcuts through them, so `itinera preprocess` writes a larger file for a
+  network with many bans.
+- On a network with more than 65,536 intersections, `algorithm=ch` could return a
+  longer route or no route.
 
 Run `itinera import` again, then `itinera preprocess`. Files written before this
 version have the roundabout, `oneway=-1` and missing node faults, so they are
@@ -30,6 +36,9 @@ refused with an error that gives the command. In the container, delete
 - `ContractionHierarchy::query` returns a `Route`. `route_from_edges` replaces
   `route_from_path`, `way_direction` replaces `is_oneway`, `detect_maneuver`
   takes the two edges, and `annotate_maneuvers` is removed.
+- `Node::ch_level` and `ContractionHierarchy::node_order` are replaced by
+  `ContractionHierarchy::node_levels`. The files start with `itinera-graph-v4` and
+  `itinera-ch-v4`.
 
 ## [Unreleased] - 2026-12-01
 
