@@ -25,10 +25,35 @@ All notable changes to this project will be documented in this file.
   network with many bans.
 - On a network with more than 65,536 intersections, `algorithm=ch` could return a
   longer route or no route.
+- A `no_u_turn` along one way also banned driving straight on along it. It now bans
+  only turning back.
+- Cars were routed over private roads, roads closed to motor vehicles and bus roads.
+  The `access`, `vehicle`, `motor_vehicle`, `motorcar`, `hgv`, `bicycle` and `foot`
+  tags now close a road to the profiles they cover.
+- Pedestrians were held to one-way streets and turn restrictions, which made walking
+  routes longer and walking isochrones smaller. A restriction's `except` tag is now
+  read, so `except=bicycle` lets bicycles turn.
+- A point could snap to a node further away than the nearest one, because degrees of
+  longitude and latitude were compared as equal lengths. It could also snap to a road
+  closed to the profile, such as a motorway for a walker, and get a 404. `/route` now
+  returns `from_snap_distance_m` and `to_snap_distance_m`, and `/isochrone` returns
+  `snap_distance_m`.
+- `/network/od-matrix` and `/network/closest-facility` lost a point, or gave it the
+  index of another, when two points were nearest to the same intersection.
+- One heavy request per CPU core stopped the server from answering anything else,
+  `/health` included. Network analysis now gets half the cores, and the matrix runs
+  one search per origin instead of one per pair.
+- A trace point with no road nearby made `/match` put every later point on the wrong
+  road. A trace also left its road for a parallel one too easily.
+- `algorithm=ch` with another profile than the hierarchy's returned a wrong travel
+  time. It now answers 400, and `itinera serve` refuses a hierarchy built from another
+  graph.
+- A road with a shape node missing from the file was too short. It now runs straight
+  between the nodes around the missing one.
 
 Run `itinera import` again, then `itinera preprocess`. Files written before this
-version have the roundabout, `oneway=-1` and missing node faults, so they are
-refused with an error that gives the command. In the container, delete
+version have the roundabout, `oneway=-1` and missing node faults and no access tags,
+so they are refused with an error that gives the command. In the container, delete
 `/data/graph.bin` and restart.
 
 ### Changed
@@ -37,8 +62,17 @@ refused with an error that gives the command. In the container, delete
   `route_from_path`, `way_direction` replaces `is_oneway`, `detect_maneuver`
   takes the two edges, and `annotate_maneuvers` is removed.
 - `Node::ch_level` and `ContractionHierarchy::node_order` are replaced by
-  `ContractionHierarchy::node_levels`. The files start with `itinera-graph-v4` and
-  `itinera-ch-v4`.
+  `ContractionHierarchy::node_levels`. The files start with `itinera-graph-v5` and
+  `itinera-ch-v5`.
+- `Edge` has `runs_against_way` and `open_to`, and an import writes two edges for every
+  road. `TurnRestriction` has `is_straight_on` and `applies_to`, and
+  `Graph::restrictions` is a map from node to restrictions, filled with
+  `Graph::add_restriction`. `Graph::turn_is_banned` takes two `DirectedWay` and a mode,
+  and `Graph::snap_within_coverage` takes a profile.
+- `ContractionHierarchy::query` has no profile argument, it uses the one the hierarchy
+  was built with. `AppState::with_ch` returns a `Result`.
+- `Graph::is_turn_restricted`, `Graph::add_shortcut`, `Graph::rebuild_reverse_index`
+  and `EdgeId` are removed, nothing called them.
 
 ## [Unreleased] - 2026-12-01
 

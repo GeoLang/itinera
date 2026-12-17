@@ -7,7 +7,7 @@ use crate::Coord;
 pub struct NodeId(pub u32);
 
 /// A node (intersection) in the road network.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub id: NodeId,
     pub coord: Coord,

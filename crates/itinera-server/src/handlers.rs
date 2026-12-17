@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::sync::Arc;
 
 use axum::{
     Router,
@@ -9,10 +9,14 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
-use itinera_core::{DEFAULT_CONCAVITY, Route, astar, dijkstra, isochrone, network_analysis, vrp};
+use itinera_core::{
+    ContractionHierarchy, DEFAULT_CONCAVITY, Route, astar, dijkstra, isochrone, network_analysis,
+    vrp,
+};
 use itinera_graph::{Coord, Graph, NodeId, SpeedProfile};
 use itinera_match::{GpsPoint, MapMatchRequest, MapMatchResult, MatchProfile, match_trace};
 
@@ -87,6 +91,8 @@ struct IsochroneQuery {
 struct RouteResponse {
     distance_m: f64,
     duration_s: f64,
+    from_snap_distance_m: f64,
+    to_snap_distance_m: f64,
     geometry: Vec<[f64; 2]>,
     steps: Vec<StepResponse>,
 }
@@ -110,6 +116,7 @@ struct NearestResponse {
 #[derive(Debug, Serialize)]
 struct IsochroneResponse {
     reachable_nodes: usize,
+    snap_distance_m: f64,
     boundary: Vec<[f64; 2]>,
 }
 
@@ -150,78 +157,51 @@ async fn route_handler(
 
     let source = state
         .graph
-        .snap_within_coverage("origin", from)
+        .snap_within_coverage("origin", from, &profile)
         .map_err(bad_request)?;
     let target = state
         .graph
-        .snap_within_coverage("destination", to)
+        .snap_within_coverage("destination", to, &profile)
         .map_err(bad_request)?;
+    let from_snap_distance_m = snap_distance_m(&state.graph, from, source);
+    let to_snap_distance_m = snap_distance_m(&state.graph, to, target);
 
-    let algo = params.algorithm.as_deref().unwrap_or("astar");
+    let algorithm = params.algorithm.unwrap_or_else(|| "astar".to_string());
+    let hierarchy = match algorithm.as_str() {
+        "ch" => Some(hierarchy_for(&state, &profile)?),
+        _ => None,
+    };
 
-    match algo {
-        "ch" => {
-            let ch = state.ch.as_ref().ok_or_else(|| {
-                bad_request(
-                    "contraction hierarchy not available; use 'astar' or 'dijkstra'".to_string(),
-                )
-            })?;
-            let route = ch.query(source, target, &profile).ok_or_else(|| {
-                (
-                    StatusCode::NOT_FOUND,
-                    Json(ErrorResponse {
-                        error: "no route found".to_string(),
-                    }),
-                )
-            })?;
-
-            Ok(Json(RouteResponse {
-                distance_m: route.distance_m,
-                duration_s: route.duration_s,
-                geometry: route.geometry.iter().map(|c| [c.lat, c.lon]).collect(),
-                steps: route
-                    .steps
-                    .iter()
-                    .map(|s| StepResponse {
-                        distance_m: s.distance_m,
-                        duration_s: s.duration_s,
-                        name: s.name.clone(),
-                        maneuver: format!("{:?}", s.maneuver),
-                    })
-                    .collect(),
-            }))
+    let graph = state.graph.clone();
+    let route: Route = run_with_permit(&state.routing_permits, move || match hierarchy {
+        Some(hierarchy) => hierarchy
+            .query(source, target)
+            .ok_or_else(|| "no route found".to_string()),
+        None if algorithm == "dijkstra" => {
+            dijkstra(&graph, source, target, &profile).map_err(|e| e.to_string())
         }
-        _ => {
-            let route: Route = match algo {
-                "dijkstra" => dijkstra(&state.graph, source, target, &profile),
-                _ => astar(&state.graph, source, target, &profile),
-            }
-            .map_err(|e| {
-                (
-                    StatusCode::NOT_FOUND,
-                    Json(ErrorResponse {
-                        error: e.to_string(),
-                    }),
-                )
-            })?;
+        None => astar(&graph, source, target, &profile).map_err(|e| e.to_string()),
+    })
+    .await
+    .map_err(|error| (StatusCode::NOT_FOUND, Json(ErrorResponse { error })))?;
 
-            Ok(Json(RouteResponse {
-                distance_m: route.distance_m,
-                duration_s: route.duration_s,
-                geometry: route.geometry.iter().map(|c| [c.lat, c.lon]).collect(),
-                steps: route
-                    .steps
-                    .iter()
-                    .map(|s| StepResponse {
-                        distance_m: s.distance_m,
-                        duration_s: s.duration_s,
-                        name: s.name.clone(),
-                        maneuver: format!("{:?}", s.maneuver),
-                    })
-                    .collect(),
-            }))
-        }
-    }
+    Ok(Json(RouteResponse {
+        distance_m: route.distance_m,
+        duration_s: route.duration_s,
+        from_snap_distance_m,
+        to_snap_distance_m,
+        geometry: route.geometry.iter().map(|c| [c.lat, c.lon]).collect(),
+        steps: route
+            .steps
+            .iter()
+            .map(|s| StepResponse {
+                distance_m: s.distance_m,
+                duration_s: s.duration_s,
+                name: s.name.clone(),
+                maneuver: format!("{:?}", s.maneuver),
+            })
+            .collect(),
+    }))
 }
 
 async fn nearest_handler(
@@ -262,24 +242,62 @@ async fn isochrone_handler(
 
     let source = state
         .graph
-        .snap_within_coverage("origin", coord)
+        .snap_within_coverage("origin", coord, &profile)
         .map_err(bad_request)?;
 
-    let result = isochrone(
-        &state.graph,
-        source,
-        params.max_seconds,
-        &profile,
-        concavity,
-    );
+    let graph = state.graph.clone();
+    let result = run_with_permit(&state.routing_permits, move || {
+        isochrone(&graph, source, params.max_seconds, &profile, concavity)
+    })
+    .await;
 
     Ok(Json(IsochroneResponse {
         reachable_nodes: result.nodes.len(),
+        snap_distance_m: snap_distance_m(&state.graph, coord, source),
         boundary: result.boundary.iter().map(|c| [c.lat, c.lon]).collect(),
     }))
 }
 
 // === Helpers ===
+
+async fn run_with_permit<T: Send + 'static>(
+    permits: &Arc<Semaphore>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let permit = permits
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("the semaphore is never closed");
+    tokio::task::spawn_blocking(move || {
+        // tokio keeps running the work after its client disconnects, so the work holds the permit
+        let _permit = permit;
+        work()
+    })
+    .await
+    .expect("the work ran to its end")
+}
+
+fn hierarchy_for(
+    state: &AppState,
+    profile: &SpeedProfile,
+) -> Result<Arc<ContractionHierarchy>, (StatusCode, Json<ErrorResponse>)> {
+    let hierarchy = state.ch.clone().ok_or_else(|| {
+        bad_request("contraction hierarchy not available; use 'astar' or 'dijkstra'".to_string())
+    })?;
+    if hierarchy.profile != *profile {
+        return Err(bad_request(format!(
+            "the contraction hierarchy has {:?} travel times, which do not match the requested \
+             {:?} profile; use 'astar' or 'dijkstra', or run `itinera preprocess` for that profile",
+            hierarchy.profile.mode, profile.mode
+        )));
+    }
+    Ok(hierarchy)
+}
+
+fn snap_distance_m(graph: &Graph, point: Coord, node: NodeId) -> f64 {
+    point.distance_to(graph.nodes[node.0 as usize].coord)
+}
 
 fn parse_coord(s: &str) -> Result<Coord, String> {
     let parts: Vec<&str> = s.split(',').collect();
@@ -379,7 +397,10 @@ async fn match_handler(
         search_radius_m,
     };
 
-    Ok(Json(match_trace(&request, &state.road_network)))
+    let matched = run_with_permit(&state.routing_permits, move || {
+        match_trace(&request, &state.road_network)
+    });
+    Ok(Json(matched.await))
 }
 
 fn resolve_match_profile(
@@ -448,6 +469,7 @@ struct OrderedStop {
 }
 
 async fn delivery_optimize(
+    State(state): State<AppState>,
     Json(req): Json<DeliveryOptimizeRequest>,
 ) -> Result<Json<DeliveryOptimizeResponse>, (StatusCode, Json<ErrorResponse>)> {
     ::metrics::counter!("itinera_delivery_requests").increment(1);
@@ -473,7 +495,11 @@ async fn delivery_optimize(
         })
         .collect();
 
-    let result = vrp::optimize_route(&depot, &stops, req.return_to_depot);
+    let (result, stops) = run_with_permit(&state.routing_permits, move || {
+        let result = vrp::optimize_route(&depot, &stops, req.return_to_depot);
+        (result, stops)
+    })
+    .await;
 
     let ordered_stops: Vec<OrderedStop> = result
         .order
@@ -499,8 +525,8 @@ async fn delivery_optimize(
 
 // === Network Analysis ===
 
-// od matrix and closest facility run one dijkstra per pair, and betweenness one
-// per sampled source, so every request is capped up front
+// od matrix, closest facility and betweenness run one search per origin, demand point or
+// sampled source, so every request is capped up front
 const MAX_NETWORK_POINTS: usize = 100;
 const MAX_NETWORK_PAIRS: usize = 2500;
 const MAX_BETWEENNESS_SAMPLE: usize = 1000;
@@ -609,7 +635,11 @@ async fn network_components(
     let req = body.map(|Json(req)| req).unwrap_or_default();
     let top_k = resolve_top_k(req.top_k)?;
 
-    let result = network_analysis::connected_components(&state.graph);
+    let graph = state.graph.clone();
+    let result = run_with_permit(&state.network_analysis_permits, move || {
+        network_analysis::connected_components(&graph)
+    })
+    .await;
 
     let mut components: Vec<ComponentSummary> = result
         .component_sizes
@@ -642,24 +672,23 @@ async fn network_od_matrix(
     check_points("destinations", &req.destinations)?;
     check_pairs(req.origins.len() * req.destinations.len())?;
 
-    let origins = snap_points(&state.graph, "origin", &req.origins)?;
-    let destinations = snap_points(&state.graph, "destination", &req.destinations)?;
-    let origin_index = index_by_node(&origins);
-    let destination_index = index_by_node(&destinations);
+    let origins = snap_points(&state.graph, "origin", &req.origins, &profile)?;
+    let destinations = snap_points(&state.graph, "destination", &req.destinations, &profile)?;
 
-    let mut entries: Vec<OdEntryResponse> =
-        network_analysis::od_matrix(&state.graph, &origins, &destinations, &profile)
-            .into_iter()
-            .map(|entry| OdEntryResponse {
-                origin_index: origin_index[&entry.origin],
-                destination_index: destination_index[&entry.destination],
-                origin_node: entry.origin.0,
-                destination_node: entry.destination.0,
-                duration_s: entry.cost,
-            })
-            .collect();
-    // od_matrix iterates destinations as a set, so impose an order here
-    entries.sort_by_key(|e| (e.origin_index, e.destination_index));
+    let graph = state.graph.clone();
+    let entries = run_with_permit(&state.network_analysis_permits, move || {
+        network_analysis::od_matrix(&graph, &origins, &destinations, &profile)
+    })
+    .await
+    .into_iter()
+    .map(|entry| OdEntryResponse {
+        origin_index: entry.origin_index,
+        destination_index: entry.destination_index,
+        origin_node: entry.origin.0,
+        destination_node: entry.destination.0,
+        duration_s: entry.cost,
+    })
+    .collect();
 
     Ok(Json(OdMatrixResponse { entries }))
 }
@@ -674,19 +703,21 @@ async fn network_closest_facility(
     check_points("facilities", &req.facilities)?;
     check_pairs(req.demand_points.len() * req.facilities.len())?;
 
-    let demand = snap_points(&state.graph, "demand point", &req.demand_points)?;
-    let facilities = snap_points(&state.graph, "facility", &req.facilities)?;
-    let demand_index = index_by_node(&demand);
-    let facility_index = index_by_node(&facilities);
+    let demand = snap_points(&state.graph, "demand point", &req.demand_points, &profile)?;
+    let facilities = snap_points(&state.graph, "facility", &req.facilities, &profile)?;
 
-    let results = network_analysis::closest_facility(&state.graph, &demand, &facilities, &profile);
-    let unreachable = demand.len() - results.len();
+    let graph = state.graph.clone();
+    let results = run_with_permit(&state.network_analysis_permits, move || {
+        network_analysis::closest_facility(&graph, &demand, &facilities, &profile)
+    })
+    .await;
+    let unreachable = req.demand_points.len() - results.len();
 
     let assignments: Vec<FacilityAssignment> = results
         .into_iter()
         .map(|r| FacilityAssignment {
-            demand_index: demand_index[&r.demand_node],
-            facility_index: facility_index[&r.facility_node],
+            demand_index: r.demand_index,
+            facility_index: r.facility_index,
             demand_node: r.demand_node.0,
             facility_node: r.facility_node.0,
             duration_s: r.cost,
@@ -714,7 +745,11 @@ async fn network_betweenness(
         )));
     }
 
-    let scores = network_analysis::betweenness_centrality(&state.graph, &profile, sample_size);
+    let graph = state.graph.clone();
+    let scores = run_with_permit(&state.network_analysis_permits, move || {
+        network_analysis::betweenness_centrality(&graph, &profile, sample_size)
+    })
+    .await;
 
     let mut nodes: Vec<CentralityEntry> = scores
         .into_iter()
@@ -777,22 +812,14 @@ fn snap_points(
     graph: &Graph,
     label: &str,
     points: &[Point],
+    profile: &SpeedProfile,
 ) -> Result<Vec<NodeId>, (StatusCode, Json<ErrorResponse>)> {
     points
         .iter()
         .map(|p| {
             graph
-                .snap_within_coverage(label, Coord::new(p.lat, p.lon))
+                .snap_within_coverage(label, Coord::new(p.lat, p.lon), profile)
                 .map_err(bad_request)
         })
         .collect()
-}
-
-/// Map each snapped node back to the first request point that produced it.
-fn index_by_node(nodes: &[NodeId]) -> HashMap<NodeId, usize> {
-    let mut map = HashMap::new();
-    for (index, &node) in nodes.iter().enumerate() {
-        map.entry(node).or_insert(index);
-    }
-    map
 }

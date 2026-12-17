@@ -153,7 +153,7 @@ fn concave_hull(points: &[Coord], concavity: f64) -> Vec<Coord> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use itinera_graph::{Edge, Node};
+    use itinera_graph::{Edge, Node, TravelModes};
 
     fn grid_graph() -> Graph {
         // 3x3 grid:
@@ -208,6 +208,8 @@ mod tests {
                 way_id: i as i64,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             })
@@ -246,6 +248,8 @@ mod tests {
                         way_id,
                         road_class: 5,
                         oneway: true,
+                        runs_against_way: false,
+                        open_to: TravelModes::ALL,
                         name: None,
                         geometry: vec![],
                     });

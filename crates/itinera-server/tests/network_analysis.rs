@@ -3,7 +3,8 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile};
+use itinera_graph::turn::RestrictionType;
+use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes, TurnRestriction};
 use itinera_server::{AppState, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -27,6 +28,8 @@ fn bidi(from: u32, to: u32, distance_m: f64, way_id: i64) -> Vec<Edge> {
         way_id,
         road_class: 5,
         oneway: false,
+        runs_against_way: false,
+        open_to: TravelModes::ALL,
         name: None,
         geometry: Vec::new(),
     };
@@ -169,6 +172,64 @@ async fn od_matrix_returns_travel_time_per_pair() {
 }
 
 #[tokio::test]
+async fn od_matrix_has_an_entry_for_every_point_when_two_snap_to_one_node() {
+    let (status, body) = post_json(
+        diamond(),
+        "/network/od-matrix",
+        json!({
+            "origins": [point(48.00, 2.00), point(48.0001, 2.00)],
+            "destinations": [point(48.01, 2.00), point(48.0101, 2.00)],
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let entries: Vec<(u64, u64, f64)> = body["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["origin_index"].as_u64().unwrap(),
+                entry["destination_index"].as_u64().unwrap(),
+                entry["duration_s"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        entries,
+        [(0, 0, 72.0), (0, 1, 72.0), (1, 0, 72.0), (1, 1, 72.0)]
+    );
+}
+
+#[tokio::test]
+async fn od_matrix_times_obey_turn_bans() {
+    let mut graph = diamond();
+    graph.add_restriction(TurnRestriction {
+        via_node: NodeId(1),
+        from_way: 1,
+        to_way: 2,
+        restriction_type: RestrictionType::No,
+        is_straight_on: false,
+        applies_to: TravelModes::ALL,
+    });
+
+    let (_, body) = post_json(
+        graph,
+        "/network/od-matrix",
+        json!({
+            "origins": [point(48.00, 2.00)],
+            "destinations": [point(48.01, 2.00), point(48.01, 2.01)],
+        }),
+    )
+    .await;
+
+    // the turn at node 1 is banned, so node 3 is reached through node 2, two hops of 216 s
+    assert_eq!(body["entries"][0]["duration_s"].as_f64().unwrap(), 72.0);
+    assert_eq!(body["entries"][1]["duration_s"].as_f64().unwrap(), 432.0);
+}
+
+#[tokio::test]
 async fn od_matrix_rejects_too_many_pairs() {
     let origins = vec![point(48.00, 2.00); 60];
     let destinations = vec![point(48.01, 2.01); 60];
@@ -243,6 +304,27 @@ async fn closest_facility_picks_the_cheapest_facility() {
 }
 
 #[tokio::test]
+async fn closest_facility_assigns_every_demand_point_when_two_snap_to_one_node() {
+    let (status, body) = post_json(
+        diamond(),
+        "/network/closest-facility",
+        json!({
+            "demand_points": [point(48.00, 2.00), point(48.0001, 2.00)],
+            "facilities": [point(48.01, 2.01), point(48.01, 2.00)],
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    let assignments = body["assignments"].as_array().unwrap();
+    assert_eq!(assignments.len(), 2);
+    for (demand_index, assignment) in assignments.iter().enumerate() {
+        assert_eq!(assignment["demand_index"], demand_index);
+        assert_eq!(assignment["facility_index"], 1);
+    }
+}
+
+#[tokio::test]
 async fn closest_facility_counts_unreachable_demand() {
     let (status, body) = post_json(
         two_components(),
@@ -310,4 +392,77 @@ async fn betweenness_rejects_zero_sample_size() {
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "sample_size must be between 1 and 1000");
+}
+
+fn street_grid(side: u32) -> Graph {
+    let id = |row: u32, column: u32| row * side + column;
+    let mut nodes = Vec::new();
+    let mut edges = Vec::new();
+    for row in 0..side {
+        for column in 0..side {
+            nodes.push(node(
+                id(row, column),
+                48.0 + f64::from(row) * 0.001,
+                2.0 + f64::from(column) * 0.001,
+            ));
+            let way_id = i64::from(id(row, column)) * 2;
+            if column + 1 < side {
+                edges.extend(bidi(
+                    id(row, column),
+                    id(row, column + 1),
+                    100.0,
+                    way_id + 1,
+                ));
+            }
+            if row + 1 < side {
+                edges.extend(bidi(
+                    id(row, column),
+                    id(row + 1, column),
+                    100.0,
+                    way_id + 2,
+                ));
+            }
+        }
+    }
+    Graph::build(nodes, edges)
+}
+
+#[tokio::test]
+async fn health_answers_while_betweenness_is_running() {
+    // tokio tests run on one thread, so work done on it delays every other request
+    let app = router(AppState::new(street_grid(40), SpeedProfile::car()));
+    let finished = std::sync::Mutex::new(Vec::new());
+
+    let betweenness = async {
+        let request = Request::builder()
+            .method("POST")
+            .uri("/network/betweenness")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "sample_size": 200 }).to_string()))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        finished.lock().unwrap().push("betweenness");
+        response.status()
+    };
+    let health = async {
+        let request = Request::builder()
+            .uri("/health")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        finished.lock().unwrap().push("health");
+        response.status()
+    };
+
+    let mut betweenness = std::pin::pin!(betweenness);
+    // started first, so it reaches its computation before the health request is sent
+    assert!(
+        std::future::poll_fn(|context| {
+            std::task::Poll::Ready(betweenness.as_mut().poll(context).is_pending())
+        })
+        .await
+    );
+    assert_eq!(health.await, StatusCode::OK);
+    assert_eq!(betweenness.await, StatusCode::OK);
+    assert_eq!(*finished.lock().unwrap(), ["health", "betweenness"]);
 }

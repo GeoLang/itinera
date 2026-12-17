@@ -1,10 +1,15 @@
 use std::collections::HashMap;
 use std::io::BufRead;
 
-use itinera_graph::{BoundingBox, Coord, Edge, Graph, Node, NodeId, TurnRestriction};
+use itinera_graph::{
+    BoundingBox, Coord, Edge, Graph, Node, NodeId, TravelMode, TravelModes, TurnRestriction,
+};
 
 use crate::error::OsmError;
-use crate::tags::{WayDirection, highway_to_road_class, way_direction};
+use crate::tags::{
+    WayDirection, highway_to_road_class, modes_allowed_on_way, modes_bound_by_turn_restriction,
+    way_direction,
+};
 
 /// Statistics from an OSM import.
 #[derive(Debug, Clone, Default)]
@@ -40,6 +45,7 @@ pub(crate) struct OsmRestriction {
     pub(crate) to_way: i64,
     pub(crate) via_node: i64,
     pub(crate) restriction_type: String,
+    pub(crate) except: Option<String>,
 }
 
 impl OsmImporter {
@@ -141,6 +147,8 @@ impl OsmImporter {
                         rel.relation_type = Some(v);
                     } else if k == "restriction" {
                         rel.restriction = Some(v);
+                    } else if k == "except" {
+                        rel.except = Some(v);
                     }
                 }
             }
@@ -172,11 +180,13 @@ impl OsmImporter {
         }
 
         // Nodes that appear in 2+ ways or are endpoints become graph nodes
-        let graph_node_osm_ids: Vec<i64> = node_usage
+        let mut graph_node_osm_ids: Vec<i64> = node_usage
             .iter()
             .filter(|&(_, &count)| count >= 2)
             .map(|(&id, _)| id)
             .collect();
+        // HashMap order changes on each run, and a saved contraction hierarchy refers to node ids
+        graph_node_osm_ids.sort_unstable();
 
         // Assign internal IDs
         let mut osm_to_internal: HashMap<i64, u32> = HashMap::new();
@@ -207,6 +217,15 @@ impl OsmImporter {
 
             let direction = way_direction(&way.tags, &way.highway);
             let oneway = direction != WayDirection::Both;
+            let allowed_modes = modes_allowed_on_way(&way.tags);
+            let modes_travelling = |travelled: WayDirection| {
+                let with_traffic = !oneway || direction == travelled;
+                TravelModes::matching(|mode| {
+                    allowed_modes.contains(mode) && (with_traffic || mode == TravelMode::Pedestrian)
+                })
+            };
+            let open_along_way = modes_travelling(WayDirection::Forward);
+            let open_against_way = modes_travelling(WayDirection::Backward);
             let name: Option<String> = way
                 .tags
                 .iter()
@@ -229,50 +248,42 @@ impl OsmImporter {
                     if let (Some(&from_id), Some(&to_id)) =
                         (osm_to_internal.get(&from_osm), osm_to_internal.get(&to_osm))
                     {
-                        // Calculate distance
-                        let mut distance = 0.0;
-                        let mut geometry = Vec::new();
-                        for j in segment_start..i {
-                            let a_osm = way.node_refs[j];
-                            let b_osm = way.node_refs[j + 1];
-                            if let (Some(&a_coord), Some(&b_coord)) =
-                                (self.osm_nodes.get(&a_osm), self.osm_nodes.get(&b_osm))
-                            {
-                                distance += a_coord.distance_to(b_coord);
-                                if j > segment_start {
-                                    geometry.push(a_coord);
-                                }
-                            }
-                        }
+                        let known_points: Vec<Coord> = way.node_refs[segment_start..=i]
+                            .iter()
+                            .filter_map(|node_ref| self.osm_nodes.get(node_ref).copied())
+                            .collect();
+                        let distance_m: f64 = known_points
+                            .windows(2)
+                            .map(|pair| pair[0].distance_to(pair[1]))
+                            .sum();
+                        let bends = &known_points[1..known_points.len() - 1];
 
-                        if direction != WayDirection::Backward {
-                            edges.push(Edge {
-                                from: NodeId(from_id),
-                                to: NodeId(to_id),
-                                distance_m: distance,
-                                duration_s: 0.0, // Computed from profile at query time
-                                way_id,
-                                road_class,
-                                oneway,
-                                name: name.clone(),
-                                geometry: geometry.clone(),
-                            });
-                        }
-
-                        if direction != WayDirection::Forward {
-                            geometry.reverse();
-                            edges.push(Edge {
-                                from: NodeId(to_id),
-                                to: NodeId(from_id),
-                                distance_m: distance,
-                                duration_s: 0.0,
-                                way_id,
-                                road_class,
-                                oneway,
-                                name: name.clone(),
-                                geometry,
-                            });
-                        }
+                        edges.push(Edge {
+                            from: NodeId(from_id),
+                            to: NodeId(to_id),
+                            distance_m,
+                            duration_s: 0.0, // Computed from profile at query time
+                            way_id,
+                            road_class,
+                            oneway,
+                            runs_against_way: false,
+                            open_to: open_along_way,
+                            name: name.clone(),
+                            geometry: bends.to_vec(),
+                        });
+                        edges.push(Edge {
+                            from: NodeId(to_id),
+                            to: NodeId(from_id),
+                            distance_m,
+                            duration_s: 0.0,
+                            way_id,
+                            road_class,
+                            oneway,
+                            runs_against_way: true,
+                            open_to: open_against_way,
+                            name: name.clone(),
+                            geometry: bends.iter().rev().copied().collect(),
+                        });
                     }
 
                     segment_start = i;
@@ -295,11 +306,13 @@ impl OsmImporter {
                     continue;
                 };
 
-                graph.restrictions.push(TurnRestriction {
+                graph.add_restriction(TurnRestriction {
                     via_node: NodeId(via_internal),
                     from_way: restriction.from_way,
                     to_way: restriction.to_way,
                     restriction_type,
+                    is_straight_on: restriction.restriction_type.ends_with("_straight_on"),
+                    applies_to: modes_bound_by_turn_restriction(restriction.except.as_deref()),
                 });
             }
         }
@@ -321,6 +334,7 @@ struct OsmRelationBuilder {
     via_node: Option<i64>,
     relation_type: Option<String>,
     restriction: Option<String>,
+    except: Option<String>,
 }
 
 impl OsmRelationBuilder {
@@ -331,6 +345,7 @@ impl OsmRelationBuilder {
             via_node: None,
             relation_type: None,
             restriction: None,
+            except: None,
         }
     }
 
@@ -351,6 +366,7 @@ impl OsmRelationBuilder {
             to_way,
             via_node,
             restriction_type: restriction,
+            except: self.except,
         })
     }
 }
@@ -475,6 +491,14 @@ mod tests {
         );
     }
 
+    fn edges_open_to(graph: &Graph, mode: TravelMode) -> Vec<&Edge> {
+        graph
+            .edges
+            .iter()
+            .filter(|edge| edge.open_to.contains(mode))
+            .collect()
+    }
+
     fn osm_id(graph: &Graph, id: NodeId) -> i64 {
         graph.nodes[id.0 as usize].osm_id
     }
@@ -504,8 +528,9 @@ mod tests {
     fn a_way_with_oneway_minus_one_is_only_driven_from_its_last_node_to_its_first() {
         let graph = bent_road(r#"<tag k="oneway" v="-1"/>"#);
 
-        assert_eq!(graph.edges.len(), 1);
-        let edge = &graph.edges[0];
+        let car_edges = edges_open_to(&graph, TravelMode::Car);
+        assert_eq!(car_edges.len(), 1);
+        let edge = car_edges[0];
         assert_eq!(osm_id(&graph, edge.from), 4);
         assert_eq!(osm_id(&graph, edge.to), 1);
         assert!(edge.oneway);
@@ -513,6 +538,133 @@ mod tests {
             edge.geometry,
             vec![Coord::new(48.02, 2.01), Coord::new(48.01, 2.01)]
         );
+    }
+
+    #[test]
+    fn a_one_way_street_is_open_both_ways_on_foot_only() {
+        for oneway_tag in [
+            r#"<tag k="oneway" v="yes"/>"#,
+            r#"<tag k="oneway" v="-1"/>"#,
+        ] {
+            let graph = bent_road(oneway_tag);
+
+            for (mode, edge_count) in [
+                (TravelMode::Car, 1),
+                (TravelMode::Truck, 1),
+                (TravelMode::Bicycle, 1),
+                (TravelMode::Pedestrian, 2),
+            ] {
+                assert_eq!(edges_open_to(&graph, mode).len(), edge_count, "{mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_private_road_is_closed_to_every_mode_in_both_directions() {
+        let graph = bent_road(r#"<tag k="access" v="private"/>"#);
+
+        for mode in [TravelMode::Car, TravelMode::Pedestrian] {
+            assert!(edges_open_to(&graph, mode).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_road_with_a_missing_shape_node_runs_straight_between_the_nodes_around_it() {
+        let graph = graph_from(
+            r#"<osm version="0.6">
+  <node id="1" lat="48.00" lon="2.00"/>
+  <node id="3" lat="48.02" lon="2.01"/>
+  <node id="4" lat="48.00" lon="2.02"/>
+  <way id="100">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <nd ref="3"/>
+    <nd ref="4"/>
+    <tag k="highway" v="residential"/>
+  </way>
+</osm>"#,
+        );
+
+        let expected_m = 2.0 * Coord::new(48.00, 2.00).distance_to(Coord::new(48.02, 2.01));
+        assert_eq!(graph.edges.len(), 2);
+        for edge in &graph.edges {
+            assert!((edge.distance_m - expected_m).abs() < 0.01);
+            assert_eq!(edge.geometry, vec![Coord::new(48.02, 2.01)]);
+        }
+    }
+
+    #[test]
+    fn importing_a_file_twice_gives_the_same_node_ids() {
+        let mut xml = String::from("<osm version=\"0.6\">\n");
+        for way in 1..=20 {
+            let (start, end) = (way * 10, way * 10 + 1);
+            for node in [start, end] {
+                xml.push_str(&format!("<node id=\"{node}\" lat=\"48.0\" lon=\"2.0\"/>\n"));
+            }
+            xml.push_str(&format!(
+                "<way id=\"{way}\">\n<nd ref=\"{start}\"/>\n<nd ref=\"{end}\"/>\n\
+                 <tag k=\"highway\" v=\"residential\"/>\n</way>\n"
+            ));
+        }
+        xml.push_str("</osm>\n");
+
+        let (first, second) = (graph_from(&xml), graph_from(&xml));
+
+        assert_eq!(first.num_nodes(), 40);
+        assert_eq!(first.nodes, second.nodes);
+    }
+
+    #[test]
+    fn a_no_u_turn_on_one_way_leaves_driving_straight_on_open() {
+        let graph = graph_from(
+            r#"<osm version="0.6">
+  <node id="1" lat="48.00" lon="2.00"/>
+  <node id="2" lat="48.00" lon="2.01"/>
+  <node id="3" lat="48.00" lon="2.02"/>
+  <node id="4" lat="48.01" lon="2.01"/>
+  <way id="100">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <nd ref="3"/>
+    <tag k="highway" v="primary"/>
+  </way>
+  <way id="101">
+    <nd ref="2"/>
+    <nd ref="4"/>
+    <tag k="highway" v="primary"/>
+  </way>
+  <relation id="1000">
+    <member type="way" ref="100" role="from"/>
+    <member type="node" ref="2" role="via"/>
+    <member type="way" ref="100" role="to"/>
+    <tag k="type" v="restriction"/>
+    <tag k="restriction" v="no_u_turn"/>
+    <tag k="except" v="bicycle"/>
+  </relation>
+</osm>"#,
+        );
+        let edge_between = |from: i64, to: i64| {
+            graph
+                .edges
+                .iter()
+                .find(|edge| osm_id(&graph, edge.from) == from && osm_id(&graph, edge.to) == to)
+                .unwrap()
+        };
+        let arriving = edge_between(1, 2);
+        let is_banned = |leaving: &Edge, mode: TravelMode| {
+            graph.turn_is_banned(
+                arriving.to,
+                arriving.directed_way(),
+                leaving.directed_way(),
+                mode,
+            )
+        };
+
+        assert!(is_banned(edge_between(2, 1), TravelMode::Car));
+        assert!(!is_banned(edge_between(2, 3), TravelMode::Car));
+        assert!(!is_banned(edge_between(2, 4), TravelMode::Car));
+        assert!(!is_banned(edge_between(2, 1), TravelMode::Bicycle));
+        assert!(!is_banned(edge_between(2, 1), TravelMode::Pedestrian));
     }
 
     #[test]
@@ -562,9 +714,8 @@ mod tests {
 </osm>"#,
         );
 
-        let mut hops: Vec<(i64, i64)> = graph
-            .edges
-            .iter()
+        let mut hops: Vec<(i64, i64)> = edges_open_to(&graph, TravelMode::Car)
+            .into_iter()
             .filter(|edge| edge.way_id == 100)
             .map(|edge| (osm_id(&graph, edge.from), osm_id(&graph, edge.to)))
             .collect();

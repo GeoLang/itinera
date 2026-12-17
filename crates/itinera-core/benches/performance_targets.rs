@@ -5,7 +5,7 @@ use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use itinera_core::{ContractionHierarchy, DEFAULT_CONCAVITY, isochrone};
-use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile};
+use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes};
 use itinera_osm::OsmImporter;
 
 /// Spacing between neighbouring intersections, about 111 m.
@@ -103,6 +103,8 @@ fn grid_parts(side: u32, style: GridStyle) -> (Vec<Node>, Vec<Edge>) {
                         way_id: way_id(side, line, horizontal),
                         road_class: road_class(style, line),
                         oneway: false,
+                        runs_against_way: false,
+                        open_to: TravelModes::ALL,
                         name: None,
                         geometry: Vec::new(),
                     });
@@ -239,7 +241,7 @@ fn contraction_hierarchy_query(criterion: &mut Criterion) {
         group.bench_function(id, |bencher| {
             bencher.iter(|| {
                 hierarchy
-                    .query(black_box(NodeId(0)), black_box(corner), &profile)
+                    .query(black_box(NodeId(0)), black_box(corner))
                     .expect("corner to corner path exists")
             });
         });

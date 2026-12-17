@@ -7,7 +7,15 @@ use uuid::Uuid;
 
 use crate::geo::lon_lat_coord;
 use crate::network::RoadNetwork;
-use crate::types::{MapMatchRequest, MapMatchResult, MatchProfile, MatchedPoint, MatchedSegment};
+use crate::types::{
+    GpsPoint, MapMatchRequest, MapMatchResult, MatchProfile, MatchedPoint, MatchedSegment,
+};
+
+const GPS_NOISE_SIGMA_M: f64 = 4.07;
+const TRANSITION_BETA: f64 = 2.0;
+
+// segment index, distance in metres and snapped point
+type Candidate = (usize, f64, [f64; 2]);
 
 /// Perform map matching on a GPS trace using a road network.
 ///
@@ -16,9 +24,6 @@ use crate::types::{MapMatchRequest, MapMatchResult, MatchProfile, MatchedPoint, 
 /// - Exponential transition probabilities (route vs. GPS distance)
 /// - Connectivity bonus for same-segment transitions
 pub fn match_trace(request: &MapMatchRequest, network: &RoadNetwork) -> MapMatchResult {
-    let sigma_z = 4.07; // GPS noise standard deviation (meters)
-    let beta = 2.0; // transition probability parameter
-
     let n_points = request.trace.len();
     if n_points == 0 {
         return MapMatchResult {
@@ -32,7 +37,7 @@ pub fn match_trace(request: &MapMatchRequest, network: &RoadNetwork) -> MapMatch
     }
 
     // Collect candidates for each GPS point
-    let all_candidates: Vec<Vec<(usize, f64, [f64; 2])>> = request
+    let all_candidates: Vec<Vec<Candidate>> = request
         .trace
         .iter()
         .map(|gps| network.candidates(gps.longitude, gps.latitude, request.search_radius_m))
@@ -44,98 +49,15 @@ pub fn match_trace(request: &MapMatchRequest, network: &RoadNetwork) -> MapMatch
         }
     }
 
-    // Viterbi algorithm
-    let mut viterbi_prob: Vec<Vec<f64>> = Vec::with_capacity(n_points);
-    let mut viterbi_prev: Vec<Vec<usize>> = Vec::with_capacity(n_points);
-
-    // Initialization
-    if all_candidates[0].is_empty() {
-        return build_fallback_result(request);
-    }
-    let init_probs: Vec<f64> = all_candidates[0]
-        .iter()
-        .map(|(_, dist, _)| emission_log_prob(*dist, sigma_z))
-        .collect();
-    viterbi_prob.push(init_probs);
-    viterbi_prev.push(vec![0; all_candidates[0].len()]);
-
-    // Recursion
-    for t in 1..n_points {
-        if all_candidates[t].is_empty() {
-            viterbi_prob.push(vec![]);
-            viterbi_prev.push(vec![]);
-            continue;
-        }
-        let prev_cands = &all_candidates[t - 1];
-        let curr_cands = &all_candidates[t];
-        let prev_probs = &viterbi_prob[t - 1];
-
-        let gps_dist = Coord::new(
-            request.trace[t - 1].latitude,
-            request.trace[t - 1].longitude,
-        )
-        .distance_to(Coord::new(
-            request.trace[t].latitude,
-            request.trace[t].longitude,
-        ));
-
-        let mut probs = vec![f64::NEG_INFINITY; curr_cands.len()];
-        let mut prevs = vec![0usize; curr_cands.len()];
-
-        for (j, (curr_seg_idx, curr_dist, _)) in curr_cands.iter().enumerate() {
-            let emission = emission_log_prob(*curr_dist, sigma_z);
-
-            for (i, (prev_seg_idx, _, prev_snap)) in prev_cands.iter().enumerate() {
-                if prev_probs.is_empty() {
-                    continue;
-                }
-                let prev_snap_pt = *prev_snap;
-                let curr_snap_pt = curr_cands[j].2;
-
-                let route_dist =
-                    lon_lat_coord(prev_snap_pt).distance_to(lon_lat_coord(curr_snap_pt));
-
-                let transition = transition_log_prob(route_dist, gps_dist, beta);
-
-                let connectivity_bonus = if curr_seg_idx == prev_seg_idx {
-                    0.5_f64.ln()
-                } else {
-                    0.0
-                };
-
-                let prob = prev_probs[i] + transition + emission + connectivity_bonus;
-                if prob > probs[j] {
-                    probs[j] = prob;
-                    prevs[j] = i;
-                }
-            }
-        }
-        viterbi_prob.push(probs);
-        viterbi_prev.push(prevs);
-    }
-
-    // Backtrack
-    let mut best_sequence: Vec<Option<usize>> = vec![None; n_points];
-    let last_valid = (0..n_points).rev().find(|&t| !viterbi_prob[t].is_empty());
-    if let Some(last_t) = last_valid {
-        let mut best_j = 0;
-        let mut best_p = f64::NEG_INFINITY;
-        for (j, &p) in viterbi_prob[last_t].iter().enumerate() {
-            if p > best_p {
-                best_p = p;
-                best_j = j;
-            }
-        }
-        best_sequence[last_t] = Some(best_j);
-
-        let mut j = best_j;
-        for t in (1..=last_t).rev() {
-            if !viterbi_prev[t].is_empty() {
-                j = viterbi_prev[t][j];
-                if !viterbi_prob[t - 1].is_empty() {
-                    best_sequence[t - 1] = Some(j);
-                }
-            }
+    let mut best_sequence: Vec<Option<usize>> = Vec::with_capacity(n_points);
+    for candidates in all_candidates.chunk_by(|left, right| left.is_empty() == right.is_empty()) {
+        let start = best_sequence.len();
+        let end = start + candidates.len();
+        if candidates[0].is_empty() {
+            best_sequence.resize(end, None);
+        } else {
+            let run = most_likely_candidates(&request.trace[start..end], candidates);
+            best_sequence.extend(run.into_iter().map(Some));
         }
     }
 
@@ -169,7 +91,7 @@ pub fn match_trace(request: &MapMatchRequest, network: &RoadNetwork) -> MapMatch
                 *segment_distances.entry(*seg_idx).or_insert(0.0) += d;
             }
 
-            let conf = (-0.5 * (dist / sigma_z).powi(2)).exp();
+            let conf = (-0.5 * (dist / GPS_NOISE_SIGMA_M).powi(2)).exp();
             confidence_sum += conf;
             confidence_count += 1;
             continue;
@@ -222,49 +144,77 @@ pub fn match_trace(request: &MapMatchRequest, network: &RoadNetwork) -> MapMatch
     }
 }
 
+fn most_likely_candidates(trace: &[GpsPoint], candidates: &[Vec<Candidate>]) -> Vec<usize> {
+    let mut log_probs: Vec<f64> = candidates[0]
+        .iter()
+        .map(|(_, dist, _)| emission_log_prob(*dist))
+        .collect();
+    let mut previous_candidates: Vec<Vec<usize>> = Vec::with_capacity(trace.len());
+
+    for t in 1..trace.len() {
+        let gps_dist = Coord::new(trace[t - 1].latitude, trace[t - 1].longitude)
+            .distance_to(Coord::new(trace[t].latitude, trace[t].longitude));
+
+        let mut next_log_probs = Vec::with_capacity(candidates[t].len());
+        let mut previous = Vec::with_capacity(candidates[t].len());
+        for (segment, dist, snap) in &candidates[t] {
+            let arrival_log_probs: Vec<f64> = candidates[t - 1]
+                .iter()
+                .zip(&log_probs)
+                .map(|((previous_segment, _, previous_snap), log_prob)| {
+                    let route_dist =
+                        lon_lat_coord(*previous_snap).distance_to(lon_lat_coord(*snap));
+                    let same_segment_bonus = if segment == previous_segment {
+                        std::f64::consts::LN_2
+                    } else {
+                        0.0
+                    };
+                    log_prob + transition_log_prob(route_dist, gps_dist) + same_segment_bonus
+                })
+                .collect();
+            let best = index_of_first_maximum(&arrival_log_probs);
+            next_log_probs.push(arrival_log_probs[best] + emission_log_prob(*dist));
+            previous.push(best);
+        }
+        log_probs = next_log_probs;
+        previous_candidates.push(previous);
+    }
+
+    let mut sequence = vec![index_of_first_maximum(&log_probs)];
+    for previous in previous_candidates.iter().rev() {
+        sequence.push(previous[sequence[sequence.len() - 1]]);
+    }
+    sequence.reverse();
+    sequence
+}
+
+fn index_of_first_maximum(values: &[f64]) -> usize {
+    (1..values.len()).fold(0, |best, index| {
+        if values[index] > values[best] {
+            index
+        } else {
+            best
+        }
+    })
+}
+
 /// Gaussian emission log-probability.
-fn emission_log_prob(distance_m: f64, sigma_z: f64) -> f64 {
-    -0.5 * (distance_m / sigma_z).powi(2) - (sigma_z * (2.0 * std::f64::consts::PI).sqrt()).ln()
+fn emission_log_prob(distance_m: f64) -> f64 {
+    -0.5 * (distance_m / GPS_NOISE_SIGMA_M).powi(2)
+        - (GPS_NOISE_SIGMA_M * (2.0 * std::f64::consts::PI).sqrt()).ln()
 }
 
 /// Exponential transition log-probability.
-fn transition_log_prob(route_dist: f64, gps_dist: f64, beta: f64) -> f64 {
+fn transition_log_prob(route_dist: f64, gps_dist: f64) -> f64 {
     let diff = (route_dist - gps_dist).abs();
-    -diff / beta - beta.ln()
-}
-
-/// Fallback result when no candidates are found.
-fn build_fallback_result(request: &MapMatchRequest) -> MapMatchResult {
-    let matched_points: Vec<MatchedPoint> = request
-        .trace
-        .iter()
-        .map(|gps| MatchedPoint {
-            original: [gps.longitude, gps.latitude],
-            snapped: [gps.longitude, gps.latitude],
-            distance_from_road_m: 0.0,
-            road_name: None,
-        })
-        .collect();
-    let route: Vec<[f64; 2]> = request
-        .trace
-        .iter()
-        .map(|gps| [gps.longitude, gps.latitude])
-        .collect();
-    MapMatchResult {
-        id: Uuid::new_v4(),
-        matched_points,
-        matched_route: route,
-        confidence: 0.0,
-        total_distance_m: 0.0,
-        road_segments: vec![],
-    }
+    -diff / TRANSITION_BETA - TRANSITION_BETA.ln()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::network::RoadNetwork;
-    use crate::types::{GpsPoint, MatchProfile};
+    use crate::types::RoadSegment;
 
     #[test]
     fn test_map_match() {
@@ -316,6 +266,86 @@ mod tests {
         let result = match_trace(&req, &network);
         assert!(result.matched_points.is_empty());
         assert_eq!(result.confidence, 0.0);
+    }
+
+    fn two_parallel_roads(latitudes: [(&str, f64); 2]) -> RoadNetwork {
+        RoadNetwork::new(
+            latitudes
+                .into_iter()
+                .map(|(name, latitude)| RoadSegment {
+                    id: Uuid::new_v4(),
+                    name: name.to_string(),
+                    road_class: "residential".to_string(),
+                    geometry: vec![[2.00, latitude], [2.01, latitude]],
+                    speed_limit_kmh: 30.0,
+                    oneway: false,
+                })
+                .collect(),
+        )
+    }
+
+    fn matched_road_names(network: &RoadNetwork, trace: &[(f64, f64)]) -> Vec<Option<String>> {
+        let request = MapMatchRequest {
+            trace: trace
+                .iter()
+                .map(|&(latitude, longitude)| GpsPoint {
+                    latitude,
+                    longitude,
+                    timestamp: None,
+                    accuracy_m: None,
+                    speed_mps: None,
+                    bearing_deg: None,
+                })
+                .collect(),
+            profile: MatchProfile::Driving,
+            search_radius_m: 50.0,
+        };
+        match_trace(&request, network)
+            .matched_points
+            .into_iter()
+            .map(|point| point.road_name)
+            .collect()
+    }
+
+    #[test]
+    fn a_point_with_no_road_nearby_leaves_the_rest_of_the_trace_on_the_nearest_road() {
+        // 0.00036 degrees of latitude is 40 m
+        let network = two_parallel_roads([("Far", 48.00036), ("Near", 48.0)]);
+        let off_road = (48.01, 2.003);
+        let near = Some("Near".to_string());
+
+        assert_eq!(
+            matched_road_names(
+                &network,
+                &[
+                    (48.0, 2.001),
+                    (48.0, 2.002),
+                    off_road,
+                    (48.0, 2.004),
+                    (48.0, 2.005),
+                ],
+            ),
+            [near.clone(), near.clone(), None, near.clone(), near.clone()]
+        );
+        assert_eq!(
+            matched_road_names(&network, &[off_road, (48.0, 2.004), (48.0, 2.005)]),
+            [None, near.clone(), near]
+        );
+    }
+
+    #[test]
+    fn a_trace_stays_on_its_road_when_one_point_is_slightly_closer_to_the_next_road() {
+        // the roads are 5 m apart, and the middle point is 3 m from one and 2 m from the other
+        let network = two_parallel_roads([("Driven", 48.0), ("Parallel", 48.000045)]);
+        let driven = Some("Driven".to_string());
+
+        assert_eq!(
+            matched_road_names(
+                &network,
+                &[(48.0, 2.002), (48.000027, 2.004), (48.0, 2.006)]
+            ),
+            [driven.clone(), driven.clone(), driven]
+        );
     }
 
     #[test]

@@ -1,12 +1,15 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use itinera_graph::{Edge, Graph, NodeId, SavedFile, SavedFileError, SpeedProfile};
+use itinera_graph::{
+    DirectedWay, Edge, Graph, NodeId, SavedFile, SavedFileError, SpeedProfile, TravelMode,
+    TravelModes,
+};
 
 use crate::route::{Route, route_from_edges};
 
 const CH_FILE: SavedFile = SavedFile {
-    magic: "itinera-ch-v4",
+    magic: "itinera-ch-v5",
     rebuild_command: "itinera preprocess",
 };
 
@@ -14,8 +17,38 @@ const CH_FILE: SavedFile = SavedFile {
 struct Neighbour {
     node: NodeId,
     weight: f64,
-    first_way: i64,
-    last_way: i64,
+    first_way: DirectedWay,
+    last_way: DirectedWay,
+}
+
+struct TurnBans<'graph> {
+    graph: &'graph Graph,
+    mode: TravelMode,
+    has_ban: Vec<bool>,
+}
+
+impl<'graph> TurnBans<'graph> {
+    fn new(graph: &'graph Graph, mode: TravelMode) -> Self {
+        let mut has_ban = vec![false; graph.num_nodes()];
+        for restriction in graph.restrictions.values().flatten() {
+            if restriction.applies_to.contains(mode) {
+                has_ban[restriction.via_node.0 as usize] = true;
+            }
+        }
+        Self {
+            graph,
+            mode,
+            has_ban,
+        }
+    }
+
+    fn has_ban_at(&self, node: NodeId) -> bool {
+        self.has_ban[node.0 as usize]
+    }
+
+    fn is_banned(&self, via: NodeId, from: DirectedWay, to: DirectedWay) -> bool {
+        self.has_ban_at(via) && self.graph.turn_is_banned(via, from, to, self.mode)
+    }
 }
 
 /// Contraction Hierarchies for fast shortest-path queries.
@@ -27,20 +60,21 @@ struct Neighbour {
 pub struct ContractionHierarchy {
     /// The augmented graph with shortcut edges.
     pub graph: Graph,
+    pub profile: SpeedProfile,
     pub node_levels: Vec<usize>,
     /// For each edge in the augmented graph, the middle node if it's a shortcut.
     pub shortcut_middle: Vec<Option<NodeId>>,
     /// First original way on this edge (or shortcut unpacking).
-    shortcut_first_way: Vec<i64>,
+    shortcut_first_way: Vec<DirectedWay>,
     /// Last original way on this edge (or shortcut unpacking).
-    shortcut_last_way: Vec<i64>,
+    shortcut_last_way: Vec<DirectedWay>,
 }
 
 #[derive(Debug, Clone)]
 struct CHState {
     cost: f64,
     node: NodeId,
-    way: i64,
+    way: DirectedWay,
 }
 
 impl PartialEq for CHState {
@@ -94,8 +128,8 @@ impl ContractionHierarchy {
         let mut contracted = vec![false; n];
         let mut contraction_order = Vec::with_capacity(n);
         let mut shortcut_middle: Vec<Option<NodeId>> = vec![None; edges.len()];
-        let mut first_ways: Vec<i64> = edges.iter().map(|e| e.way_id).collect();
-        let mut last_ways: Vec<i64> = first_ways.clone();
+        let mut first_ways: Vec<DirectedWay> = edges.iter().map(Edge::directed_way).collect();
+        let mut last_ways = first_ways.clone();
 
         let mut out_adj: Vec<Vec<Neighbour>> = vec![Vec::new(); n];
         let mut in_adj: Vec<Vec<Neighbour>> = vec![Vec::new(); n];
@@ -103,26 +137,24 @@ impl ContractionHierarchy {
         for edge in edges.iter() {
             let weight = graph.edge_weight(edge, profile);
             if weight < f64::INFINITY {
+                let way = edge.directed_way();
                 out_adj[edge.from.0 as usize].push(Neighbour {
                     node: edge.to,
                     weight,
-                    first_way: edge.way_id,
-                    last_way: edge.way_id,
+                    first_way: way,
+                    last_way: way,
                 });
                 in_adj[edge.to.0 as usize].push(Neighbour {
                     node: edge.from,
                     weight,
-                    first_way: edge.way_id,
-                    last_way: edge.way_id,
+                    first_way: way,
+                    last_way: way,
                 });
             }
         }
 
         // routes can loop back to a junction to get around a turn ban, contracting it drops the loop
-        let mut has_turn_ban = vec![false; n];
-        for restriction in &graph.restrictions {
-            has_turn_ban[restriction.via_node.0 as usize] = true;
-        }
+        let turn_bans = TurnBans::new(graph, profile.mode);
 
         // Contract nodes in order of priority
         loop {
@@ -130,17 +162,11 @@ impl ContractionHierarchy {
             let mut best_priority = i64::MAX;
 
             for node_idx in 0..n {
-                if contracted[node_idx] || has_turn_ban[node_idx] {
+                if contracted[node_idx] || turn_bans.has_ban_at(NodeId(node_idx as u32)) {
                     continue;
                 }
-                let shortcuts = count_shortcuts_needed(
-                    node_idx,
-                    &out_adj,
-                    &in_adj,
-                    &contracted,
-                    &has_turn_ban,
-                    graph,
-                );
+                let shortcuts =
+                    count_shortcuts_needed(node_idx, &out_adj, &in_adj, &contracted, &turn_bans);
                 let in_degree = in_adj[node_idx]
                     .iter()
                     .filter(|nb| !contracted[nb.node.0 as usize])
@@ -175,12 +201,9 @@ impl ContractionHierarchy {
 
             for uv in &incoming {
                 for vw in &outgoing {
-                    if graph.turn_is_banned(NodeId(v as u32), uv.last_way, vw.first_way) {
-                        continue;
-                    }
                     let shortcut_cost = uv.weight + vw.weight;
 
-                    if needs_shortcut(uv, vw, v, &out_adj, &contracted, &has_turn_ban, graph) {
+                    if needs_shortcut(uv, vw, v, &out_adj, &contracted, &turn_bans) {
                         let sc_distance = shortcut_cost * 50.0 / 3.6;
                         edges.push(Edge {
                             from: uv.node,
@@ -190,6 +213,8 @@ impl ContractionHierarchy {
                             way_id: -1,
                             road_class: 0,
                             oneway: true,
+                            runs_against_way: false,
+                            open_to: TravelModes::ALL,
                             name: None,
                             geometry: Vec::new(),
                         });
@@ -214,7 +239,7 @@ impl ContractionHierarchy {
         }
 
         // Keep shortcut metadata aligned after Graph::build sorts edges.
-        let mut packed: Vec<(Edge, Option<NodeId>, i64, i64)> = edges
+        let mut packed: Vec<(Edge, Option<NodeId>, DirectedWay, DirectedWay)> = edges
             .into_iter()
             .zip(shortcut_middle)
             .zip(first_ways)
@@ -240,6 +265,7 @@ impl ContractionHierarchy {
 
         Self {
             graph: augmented,
+            profile: profile.clone(),
             node_levels: node_levels(n, &contraction_order),
             shortcut_middle: sorted_middle,
             shortcut_first_way: sorted_first,
@@ -247,29 +273,43 @@ impl ContractionHierarchy {
         }
     }
 
-    fn first_way(&self, edge_idx: usize) -> i64 {
+    #[must_use]
+    pub fn was_built_from(&self, graph: &Graph) -> bool {
+        let original_edges = self
+            .graph
+            .edges
+            .iter()
+            .zip(&self.shortcut_middle)
+            .filter(|(_, middle)| middle.is_none())
+            .map(|(edge, _)| edge);
+        self.graph.nodes == graph.nodes
+            && self.graph.restrictions == graph.restrictions
+            && original_edges.eq(&graph.edges)
+    }
+
+    fn first_way(&self, edge_idx: usize) -> DirectedWay {
         self.shortcut_first_way[edge_idx]
     }
 
-    fn last_way(&self, edge_idx: usize) -> i64 {
+    fn last_way(&self, edge_idx: usize) -> DirectedWay {
         self.shortcut_last_way[edge_idx]
     }
 
     /// Travel time along an edge of the augmented graph.
     ///
     /// A shortcut has no road class to look a speed up from, so it carries the summed cost of
-    /// the two edges it replaces, under the profile the hierarchy was built with.
-    fn edge_weight(&self, edge_idx: usize, profile: &SpeedProfile) -> f64 {
+    /// the two edges it replaces.
+    fn edge_weight(&self, edge_idx: usize) -> f64 {
         let edge = &self.graph.edges[edge_idx];
         if self.shortcut_middle[edge_idx].is_some() {
             edge.duration_s
         } else {
-            self.graph.edge_weight(edge, profile)
+            self.graph.edge_weight(edge, &self.profile)
         }
     }
 
     /// Query shortest path using bidirectional CH search.
-    pub fn query(&self, source: NodeId, target: NodeId, profile: &SpeedProfile) -> Option<Route> {
+    pub fn query(&self, source: NodeId, target: NodeId) -> Option<Route> {
         let n = self.graph.num_nodes();
         let src_idx = source.0 as usize;
         let tgt_idx = target.0 as usize;
@@ -279,18 +319,26 @@ impl ContractionHierarchy {
         }
 
         if source == target {
-            return Some(route_from_edges(&self.graph, source, &[], profile, 0.0));
+            return Some(route_from_edges(
+                &self.graph,
+                source,
+                &[],
+                &self.profile,
+                0.0,
+            ));
         }
 
-        let mut fwd_dist: Vec<HashMap<i64, f64>> = vec![HashMap::new(); n];
-        let mut fwd_prev: Vec<HashMap<i64, (usize, i64)>> = vec![HashMap::new(); n];
-        let mut fwd_settled: Vec<HashSet<i64>> = vec![HashSet::new(); n];
-        fwd_dist[src_idx].insert(0, 0.0);
+        let mode = self.profile.mode;
 
-        let mut bwd_dist: Vec<HashMap<i64, f64>> = vec![HashMap::new(); n];
-        let mut bwd_prev: Vec<HashMap<i64, (usize, i64)>> = vec![HashMap::new(); n];
-        let mut bwd_settled: Vec<HashSet<i64>> = vec![HashSet::new(); n];
-        bwd_dist[tgt_idx].insert(0, 0.0);
+        let mut fwd_dist: Vec<HashMap<DirectedWay, f64>> = vec![HashMap::new(); n];
+        let mut fwd_prev: Vec<HashMap<DirectedWay, (usize, DirectedWay)>> = vec![HashMap::new(); n];
+        let mut fwd_settled: Vec<HashSet<DirectedWay>> = vec![HashSet::new(); n];
+        fwd_dist[src_idx].insert(DirectedWay::NONE, 0.0);
+
+        let mut bwd_dist: Vec<HashMap<DirectedWay, f64>> = vec![HashMap::new(); n];
+        let mut bwd_prev: Vec<HashMap<DirectedWay, (usize, DirectedWay)>> = vec![HashMap::new(); n];
+        let mut bwd_settled: Vec<HashSet<DirectedWay>> = vec![HashSet::new(); n];
+        bwd_dist[tgt_idx].insert(DirectedWay::NONE, 0.0);
 
         let mut fwd_heap = BinaryHeap::new();
         let mut bwd_heap = BinaryHeap::new();
@@ -298,16 +346,16 @@ impl ContractionHierarchy {
         fwd_heap.push(CHState {
             cost: 0.0,
             node: source,
-            way: 0,
+            way: DirectedWay::NONE,
         });
         bwd_heap.push(CHState {
             cost: 0.0,
             node: target,
-            way: 0,
+            way: DirectedWay::NONE,
         });
 
         let mut best_cost = f64::INFINITY;
-        let mut meeting: Option<(NodeId, i64, i64)> = None;
+        let mut meeting: Option<(NodeId, DirectedWay, DirectedWay)> = None;
 
         loop {
             let fwd_done = fwd_heap.is_empty();
@@ -323,10 +371,10 @@ impl ContractionHierarchy {
                 if cost > best_cost {
                     // prune
                 } else if fwd_settled[node_idx].insert(way) {
-                    let bwd_arrivals: Vec<(i64, f64)> =
+                    let bwd_arrivals: Vec<(DirectedWay, f64)> =
                         bwd_dist[node_idx].iter().map(|(&w, &c)| (w, c)).collect();
                     for (bwd_way, bwd_cost) in bwd_arrivals {
-                        if self.graph.turn_is_banned(node, way, bwd_way) {
+                        if self.graph.turn_is_banned(node, way, bwd_way, mode) {
                             continue;
                         }
                         let total = cost + bwd_cost;
@@ -345,14 +393,16 @@ impl ContractionHierarchy {
                         if to_idx < n && self.node_levels[to_idx] >= node_level {
                             if self
                                 .graph
-                                .turn_is_banned(node, way, self.first_way(edge_idx))
+                                .turn_is_banned(node, way, self.first_way(edge_idx), mode)
                             {
                                 continue;
                             }
-                            let weight = self.edge_weight(edge_idx, profile);
+                            let weight = self.edge_weight(edge_idx);
                             if weight < f64::INFINITY {
                                 let new_cost = cost + weight;
-                                let next_way = self.last_way(edge_idx);
+                                let next_way = self
+                                    .graph
+                                    .way_if_turns_are_restricted(edge.to, self.last_way(edge_idx));
                                 let better = fwd_dist[to_idx]
                                     .get(&next_way)
                                     .copied()
@@ -378,10 +428,10 @@ impl ContractionHierarchy {
                 if cost > best_cost {
                     // prune
                 } else if bwd_settled[node_idx].insert(way) {
-                    let fwd_arrivals: Vec<(i64, f64)> =
+                    let fwd_arrivals: Vec<(DirectedWay, f64)> =
                         fwd_dist[node_idx].iter().map(|(&w, &c)| (w, c)).collect();
                     for (fwd_way, fwd_cost) in fwd_arrivals {
-                        if self.graph.turn_is_banned(node, fwd_way, way) {
+                        if self.graph.turn_is_banned(node, fwd_way, way, mode) {
                             continue;
                         }
                         let total = fwd_cost + cost;
@@ -398,16 +448,21 @@ impl ContractionHierarchy {
                         let edge = &self.graph.edges[ei as usize];
                         let from_idx = edge.from.0 as usize;
                         if from_idx < n && self.node_levels[from_idx] >= node_level {
-                            if self
-                                .graph
-                                .turn_is_banned(node, self.last_way(ei as usize), way)
-                            {
+                            if self.graph.turn_is_banned(
+                                node,
+                                self.last_way(ei as usize),
+                                way,
+                                mode,
+                            ) {
                                 continue;
                             }
-                            let weight = self.edge_weight(ei as usize, profile);
+                            let weight = self.edge_weight(ei as usize);
                             if weight < f64::INFINITY {
                                 let new_cost = cost + weight;
-                                let next_way = self.first_way(ei as usize);
+                                let next_way = self.graph.way_if_turns_are_restricted(
+                                    edge.from,
+                                    self.first_way(ei as usize),
+                                );
                                 let better = bwd_dist[from_idx]
                                     .get(&next_way)
                                     .copied()
@@ -457,14 +512,14 @@ impl ContractionHierarchy {
 
         let mut edges = Vec::new();
         for edge_idx in packed_edges {
-            self.unpack_edge(edge_idx, profile, &mut edges);
+            self.unpack_edge(edge_idx, &mut edges);
         }
 
         Some(route_from_edges(
             &self.graph,
             source,
             &edges,
-            profile,
+            &self.profile,
             best_cost,
         ))
     }
@@ -478,7 +533,6 @@ impl ContractionHierarchy {
     fn unpack_edge<'hierarchy>(
         &'hierarchy self,
         edge_idx: usize,
-        profile: &SpeedProfile,
         unpacked: &mut Vec<&'hierarchy Edge>,
     ) {
         let edge = &self.graph.edges[edge_idx];
@@ -488,7 +542,7 @@ impl ContractionHierarchy {
         };
 
         let halves_weight = |&(first_half, second_half): &(usize, usize)| {
-            self.edge_weight(first_half, profile) + self.edge_weight(second_half, profile)
+            self.edge_weight(first_half) + self.edge_weight(second_half)
         };
         let (first_half, second_half) = self
             .edges_between(edge.from, middle)
@@ -503,13 +557,14 @@ impl ContractionHierarchy {
                         middle,
                         self.last_way(first_half),
                         self.first_way(second_half),
+                        self.profile.mode,
                     )
             })
             .min_by(|left, right| halves_weight(left).total_cmp(&halves_weight(right)))
             .expect("both halves of a shortcut are edges of the hierarchy");
 
-        self.unpack_edge(first_half, profile, unpacked);
-        self.unpack_edge(second_half, profile, unpacked);
+        self.unpack_edge(first_half, unpacked);
+        self.unpack_edge(second_half, unpacked);
     }
 }
 
@@ -518,8 +573,7 @@ fn count_shortcuts_needed(
     out_adj: &[Vec<Neighbour>],
     in_adj: &[Vec<Neighbour>],
     contracted: &[bool],
-    has_turn_ban: &[bool],
-    graph: &Graph,
+    turn_bans: &TurnBans,
 ) -> i64 {
     let incoming: Vec<_> = in_adj[v]
         .iter()
@@ -533,10 +587,7 @@ fn count_shortcuts_needed(
     let mut count = 0i64;
     for uv in &incoming {
         for vw in &outgoing {
-            if graph.turn_is_banned(NodeId(v as u32), uv.last_way, vw.first_way) {
-                continue;
-            }
-            if needs_shortcut(uv, vw, v, out_adj, contracted, has_turn_ban, graph) {
+            if needs_shortcut(uv, vw, v, out_adj, contracted, turn_bans) {
                 count += 1;
             }
         }
@@ -550,20 +601,19 @@ fn needs_shortcut(
     v: usize,
     out_adj: &[Vec<Neighbour>],
     contracted: &[bool],
-    has_turn_ban: &[bool],
-    graph: &Graph,
+    turn_bans: &TurnBans,
 ) -> bool {
     let (u, w) = (uv.node, vw.node);
     let shortcut_cost = uv.weight + vw.weight;
     let n = out_adj.len();
-    let mut dist: HashMap<(u32, i64), f64> = HashMap::new();
+    let mut dist: HashMap<(u32, DirectedWay), f64> = HashMap::new();
     let mut heap = BinaryHeap::new();
 
-    dist.insert((u.0, 0), 0.0);
+    dist.insert((u.0, DirectedWay::NONE), 0.0);
     heap.push(CHState {
         cost: 0.0,
         node: u,
-        way: 0,
+        way: DirectedWay::NONE,
     });
 
     let max_settle = 5 * n.min(100);
@@ -571,7 +621,7 @@ fn needs_shortcut(
 
     while let Some(CHState { cost, node, way }) = heap.pop() {
         // turn bans apply to one arriving road, so a path ending on another road can be undrivable
-        let next_turn_matches = !has_turn_ban[w.0 as usize] || way == vw.last_way;
+        let next_turn_matches = !turn_bans.has_ban_at(w) || way == vw.last_way;
         if node == w && cost <= shortcut_cost && next_turn_matches {
             return false;
         }
@@ -595,15 +645,20 @@ fn needs_shortcut(
             if next_idx == v || contracted[next_idx] {
                 continue;
             }
-            if graph.turn_is_banned(node, way, nb.first_way) {
+            if turn_bans.is_banned(node, way, nb.first_way) {
                 continue;
             }
-            let leaves_start = way == 0;
-            if leaves_start && has_turn_ban[u.0 as usize] && nb.first_way != uv.first_way {
+            let leaves_start = node == u && way == DirectedWay::NONE;
+            if leaves_start && turn_bans.has_ban_at(u) && nb.first_way != uv.first_way {
                 continue;
             }
             let new_cost = cost + nb.weight;
-            let next_key = (nb.node.0, nb.last_way);
+            let next_way = if turn_bans.has_ban_at(nb.node) {
+                nb.last_way
+            } else {
+                DirectedWay::NONE
+            };
+            let next_key = (nb.node.0, next_way);
             if new_cost < dist.get(&next_key).copied().unwrap_or(f64::INFINITY)
                 && new_cost <= shortcut_cost
             {
@@ -611,7 +666,7 @@ fn needs_shortcut(
                 heap.push(CHState {
                     cost: new_cost,
                     node: nb.node,
-                    way: nb.last_way,
+                    way: next_way,
                 });
             }
         }
@@ -658,6 +713,8 @@ mod tests {
                 way_id: 1,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -669,6 +726,8 @@ mod tests {
                 way_id: 2,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -680,6 +739,8 @@ mod tests {
                 way_id: 3,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -691,6 +752,8 @@ mod tests {
                 way_id: 1,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -702,6 +765,8 @@ mod tests {
                 way_id: 2,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -713,6 +778,8 @@ mod tests {
                 way_id: 3,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -739,7 +806,7 @@ mod tests {
         let profile = SpeedProfile::car();
         let ch = ContractionHierarchy::build(&g, &profile);
 
-        let result = ch.query(NodeId(0), NodeId(3), &profile);
+        let result = ch.query(NodeId(0), NodeId(3));
         assert!(result.is_some());
         let route = result.unwrap();
         assert!(route.duration_s > 0.0);
@@ -753,7 +820,7 @@ mod tests {
         let profile = SpeedProfile::car();
         let ch = ContractionHierarchy::build(&g, &profile);
 
-        let route = ch.query(NodeId(1), NodeId(1), &profile).unwrap();
+        let route = ch.query(NodeId(1), NodeId(1)).unwrap();
         assert_eq!(route.duration_s, 0.0);
         assert_eq!(route.node_ids, vec![1]);
     }
@@ -763,7 +830,7 @@ mod tests {
         let g = test_graph();
         let profile = SpeedProfile::car();
         let ch = ContractionHierarchy::build(&g, &profile);
-        let route = ch.query(NodeId(0), NodeId(3), &profile).unwrap();
+        let route = ch.query(NodeId(0), NodeId(3)).unwrap();
 
         assert!((route.distance_m - 1500.0).abs() < 1e-6);
         assert!(!route.steps.is_empty());
@@ -771,7 +838,7 @@ mod tests {
 
         let ped = SpeedProfile::pedestrian();
         let ch_ped = ContractionHierarchy::build(&g, &ped);
-        let ped_route = ch_ped.query(NodeId(0), NodeId(3), &ped).unwrap();
+        let ped_route = ch_ped.query(NodeId(0), NodeId(3)).unwrap();
         assert!((ped_route.distance_m - 1500.0).abs() < 1e-6);
         let fabricated = ped_route.duration_s * 50.0 / 3.6;
         assert!((fabricated - ped_route.distance_m).abs() > 100.0);
@@ -797,6 +864,8 @@ mod tests {
                 way_id: 1,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             })
@@ -808,14 +877,13 @@ mod tests {
         let hierarchy = ContractionHierarchy {
             node_levels: node_levels(graph.num_nodes(), &contraction_order),
             shortcut_middle: vec![None; edge_count],
-            shortcut_first_way: vec![1; edge_count],
-            shortcut_last_way: vec![1; edge_count],
+            shortcut_first_way: vec![DirectedWay::new(1, false); edge_count],
+            shortcut_last_way: vec![DirectedWay::new(1, false); edge_count],
             graph,
+            profile: SpeedProfile::car(),
         };
 
-        let route = hierarchy
-            .query(NodeId(65_530), NodeId(65_539), &SpeedProfile::car())
-            .unwrap();
+        let route = hierarchy.query(NodeId(65_530), NodeId(65_539)).unwrap();
 
         assert_eq!(route.node_ids, (65_530..=65_539).collect::<Vec<u32>>());
         assert_eq!(route.distance_m, 900.0);
@@ -853,6 +921,8 @@ mod tests {
                 way_id: 1,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -864,6 +934,8 @@ mod tests {
                 way_id: 2,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -875,6 +947,8 @@ mod tests {
                 way_id: 3,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -886,16 +960,20 @@ mod tests {
                 way_id: 4,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
         ];
         let mut g = Graph::build(nodes, edges);
-        g.restrictions.push(TurnRestriction {
+        g.add_restriction(TurnRestriction {
             via_node: NodeId(1),
             from_way: 1,
             to_way: 2,
             restriction_type: itinera_graph::turn::RestrictionType::No,
+            is_straight_on: false,
+            applies_to: TravelModes::ALL,
         });
         g
     }
@@ -907,7 +985,7 @@ mod tests {
         let ch = ContractionHierarchy::build(&g, &profile);
         assert_eq!(ch.graph.restrictions.len(), 1);
 
-        let route = ch.query(NodeId(0), NodeId(2), &profile).unwrap();
+        let route = ch.query(NodeId(0), NodeId(2)).unwrap();
         assert_eq!(route.node_ids, vec![0, 3, 2]);
         assert!(!route.node_ids.windows(2).any(|hop| hop == [1, 2]));
         assert!((route.distance_m - 1600.0).abs() < 1e-6);

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::NodeId;
+use crate::{DirectedWay, NodeId, TravelModes};
 
 /// Names for `Edge::road_class`, index 0 being the class the OSM import gives a
 /// way it does not recognise.
@@ -24,12 +24,8 @@ pub fn road_class_name(road_class: u8) -> &'static str {
         .unwrap_or(ROAD_CLASS_NAMES[0])
 }
 
-/// Opaque edge identifier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct EdgeId(pub u32);
-
 /// A directed edge in the road network graph.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Edge {
     /// Source node.
     pub from: NodeId,
@@ -45,8 +41,17 @@ pub struct Edge {
     pub road_class: u8,
     /// Whether this is a one-way edge.
     pub oneway: bool,
+    pub runs_against_way: bool,
+    pub open_to: TravelModes,
     /// Optional road name.
     pub name: Option<String>,
     /// Edge geometry (sequence of intermediate coordinates, excluding endpoints).
     pub geometry: Vec<crate::Coord>,
+}
+
+impl Edge {
+    #[must_use]
+    pub fn directed_way(&self) -> DirectedWay {
+        DirectedWay::new(self.way_id, self.runs_against_way)
+    }
 }

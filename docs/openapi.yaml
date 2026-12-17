@@ -54,8 +54,8 @@ paths:
             enum: [dijkstra, astar, ch]
             default: astar
           description: >-
-            `ch` needs the server started with `--ch`, and gives correct times only
-            for the profile the hierarchy was built with. Any other value runs `astar`.
+            `ch` needs the server started with `--ch`, and answers only for the profile
+            the hierarchy was built with. Any other value runs `astar`.
       responses:
         '200':
           description: Route result
@@ -64,7 +64,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/RouteResponse'
         '400':
-          description: Bad coordinate or profile, a point outside the network, or `ch` without a hierarchy
+          description: Bad coordinate or profile, a point outside the network, or `ch` without a hierarchy for the profile
           content:
             application/json:
               schema:
@@ -153,6 +153,9 @@ paths:
                 properties:
                   reachable_nodes:
                     type: integer
+                  snap_distance_m:
+                    type: number
+                    description: Meters from the query point to the node the isochrone starts at
                   boundary:
                     type: array
                     description: Concave hull of the reachable nodes, as an open ring
@@ -378,7 +381,7 @@ paths:
       summary: Origin-destination matrix
       description: >-
         Travel time between every origin and destination pair. Unreachable pairs
-        are omitted. Points snap to the nearest graph node.
+        are omitted. Points snap to the nearest graph node with a road open to the profile.
       requestBody:
         required: true
         content:
@@ -717,6 +720,12 @@ components:
         duration_s:
           type: number
           description: Total travel time in seconds
+        from_snap_distance_m:
+          type: number
+          description: Meters from the `from` point to the node the route starts at
+        to_snap_distance_m:
+          type: number
+          description: Meters from the `to` point to the node the route ends at
         geometry:
           type: array
           items:

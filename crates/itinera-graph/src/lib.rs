@@ -14,9 +14,9 @@ pub mod turn;
 
 pub use bbox::BoundingBox;
 pub use coord::{Coord, EARTH_RADIUS_M};
-pub use edge::{Edge, EdgeId, ROAD_CLASS_NAMES, road_class_name};
+pub use edge::{Edge, ROAD_CLASS_NAMES, road_class_name};
 pub use graph::Graph;
 pub use node::{Node, NodeId};
-pub use profile::{SpeedProfile, TravelMode};
+pub use profile::{SpeedProfile, TravelMode, TravelModes};
 pub use saved_file::{SavedFile, SavedFileError};
-pub use turn::{TurnCost, TurnRestriction};
+pub use turn::{DirectedWay, TurnCost, TurnRestriction};

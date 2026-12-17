@@ -1,9 +1,9 @@
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use itinera_core::ContractionHierarchy;
 use itinera_graph::{Graph, SpeedProfile, road_class_name};
 use itinera_match::{RoadNetwork, RoadSegment};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 const UNNAMED_ROAD: &str = "unnamed";
@@ -17,42 +17,45 @@ pub struct AppState {
     pub ch: Option<Arc<ContractionHierarchy>>,
     /// The graph rebuilt as matcher segments, for `POST /match`.
     pub road_network: Arc<RoadNetwork>,
+    pub routing_permits: Arc<Semaphore>,
+    pub network_analysis_permits: Arc<Semaphore>,
 }
 
 impl AppState {
     #[must_use]
     pub fn new(graph: Graph, profile: SpeedProfile) -> Self {
         let road_network = Arc::new(road_network_from_graph(&graph, &profile));
+        let core_count = std::thread::available_parallelism().map_or(1, |count| count.get());
         Self {
             graph: Arc::new(graph),
             profile,
             ch: None,
             road_network,
+            routing_permits: Arc::new(Semaphore::new(core_count)),
+            // network analysis can take seconds, half the cores keep answering routes
+            network_analysis_permits: Arc::new(Semaphore::new(core_count.div_ceil(2))),
         }
     }
 
-    #[must_use]
-    pub fn with_ch(mut self, ch: ContractionHierarchy) -> Self {
+    pub fn with_ch(mut self, ch: ContractionHierarchy) -> Result<Self, String> {
+        if !ch.was_built_from(&self.graph) {
+            return Err(
+                "the contraction hierarchy was built from another graph, run `itinera preprocess` \
+                 on this one"
+                    .to_string(),
+            );
+        }
         self.ch = Some(Arc::new(ch));
-        self
+        Ok(self)
     }
 }
 
-/// One matcher segment per road, geometry in [lon, lat] order. A two-way road is
-/// a pair of opposing edges, so the second one to come up is dropped.
+/// One matcher segment per road, geometry in [lon, lat] order.
 fn road_network_from_graph(graph: &Graph, profile: &SpeedProfile) -> RoadNetwork {
-    let mut converted: HashSet<(u32, u32, i64)> = HashSet::new();
     let mut segments = Vec::new();
 
-    for edge in &graph.edges {
-        let undirected = (
-            edge.from.0.min(edge.to.0),
-            edge.from.0.max(edge.to.0),
-            edge.way_id,
-        );
-        if !edge.oneway && !converted.insert(undirected) {
-            continue;
-        }
+    // osm imports give every road one edge per direction
+    for edge in graph.edges.iter().filter(|edge| !edge.runs_against_way) {
         let (Some(from), Some(to)) = (graph.node_coord(edge.from), graph.node_coord(edge.to))
         else {
             continue;

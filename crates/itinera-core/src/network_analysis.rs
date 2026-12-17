@@ -6,11 +6,11 @@
 //! - Closest facility analysis
 //! - Network betweenness centrality (approximate)
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 use itinera_graph::{Graph, NodeId, SpeedProfile};
 
-use crate::dijkstra::dijkstra;
+use crate::astar::travel_times;
 use crate::error::RoutingError;
 
 /// Result of connected component analysis.
@@ -27,6 +27,8 @@ pub struct ComponentResult {
 /// A single OD matrix entry.
 #[derive(Debug, Clone)]
 pub struct OdEntry {
+    pub origin_index: usize,
+    pub destination_index: usize,
     pub origin: NodeId,
     pub destination: NodeId,
     /// Travel cost (time in seconds or distance in meters depending on profile).
@@ -36,6 +38,8 @@ pub struct OdEntry {
 /// Closest facility result.
 #[derive(Debug, Clone)]
 pub struct ClosestFacility {
+    pub demand_index: usize,
+    pub facility_index: usize,
     pub demand_node: NodeId,
     pub facility_node: NodeId,
     pub cost: f64,
@@ -104,17 +108,19 @@ pub fn od_matrix(
     destinations: &[NodeId],
     profile: &SpeedProfile,
 ) -> Vec<OdEntry> {
-    let dest_set: HashSet<NodeId> = destinations.iter().copied().collect();
     let mut results = Vec::new();
 
-    for &origin in origins {
-        // Run Dijkstra from origin to all destinations
-        for &dest in &dest_set {
-            if let Ok(route) = dijkstra(graph, origin, dest, profile) {
+    for (origin_index, &origin) in origins.iter().enumerate() {
+        let costs = travel_times(graph, origin, destinations, profile);
+        for (destination_index, (&destination, cost)) in destinations.iter().zip(costs).enumerate()
+        {
+            if let Some(cost) = cost {
                 results.push(OdEntry {
+                    origin_index,
+                    destination_index,
                     origin,
-                    destination: dest,
-                    cost: route.duration_s,
+                    destination,
+                    cost,
                 });
             }
         }
@@ -134,24 +140,21 @@ pub fn closest_facility(
 ) -> Vec<ClosestFacility> {
     let mut results = Vec::with_capacity(demand_nodes.len());
 
-    for &demand in demand_nodes {
-        let mut best: Option<ClosestFacility> = None;
+    for (demand_index, &demand_node) in demand_nodes.iter().enumerate() {
+        let closest = travel_times(graph, demand_node, facilities, profile)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(facility_index, cost)| Some((facility_index, cost?)))
+            .min_by(|(_, left), (_, right)| left.total_cmp(right));
 
-        for &facility in facilities {
-            if let Ok(route) = dijkstra(graph, demand, facility, profile) {
-                let cost = route.duration_s;
-                if best.as_ref().is_none_or(|b| cost < b.cost) {
-                    best = Some(ClosestFacility {
-                        demand_node: demand,
-                        facility_node: facility,
-                        cost,
-                    });
-                }
-            }
-        }
-
-        if let Some(b) = best {
-            results.push(b);
+        if let Some((facility_index, cost)) = closest {
+            results.push(ClosestFacility {
+                demand_index,
+                facility_index,
+                demand_node,
+                facility_node: facilities[facility_index],
+                cost,
+            });
         }
     }
 
@@ -317,7 +320,7 @@ pub fn validate_node(graph: &Graph, node: NodeId) -> Result<(), RoutingError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile};
+    use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes};
 
     fn test_graph() -> Graph {
         // Simple diamond graph:
@@ -354,6 +357,8 @@ mod tests {
                 way_id: 1,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("Road A".into()),
                 geometry: vec![],
             },
@@ -365,6 +370,8 @@ mod tests {
                 way_id: 1,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("Road A".into()),
                 geometry: vec![],
             },
@@ -376,6 +383,8 @@ mod tests {
                 way_id: 2,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("Road B".into()),
                 geometry: vec![],
             },
@@ -387,6 +396,8 @@ mod tests {
                 way_id: 2,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("Road B".into()),
                 geometry: vec![],
             },
@@ -398,6 +409,8 @@ mod tests {
                 way_id: 3,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("Road C".into()),
                 geometry: vec![],
             },
@@ -409,6 +422,8 @@ mod tests {
                 way_id: 3,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("Road C".into()),
                 geometry: vec![],
             },
@@ -420,6 +435,8 @@ mod tests {
                 way_id: 4,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("Road D".into()),
                 geometry: vec![],
             },
@@ -431,6 +448,8 @@ mod tests {
                 way_id: 4,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("Road D".into()),
                 geometry: vec![],
             },
@@ -477,6 +496,8 @@ mod tests {
                 way_id: 1,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -488,6 +509,8 @@ mod tests {
                 way_id: 1,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -499,6 +522,8 @@ mod tests {
                 way_id: 2,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -510,6 +535,8 @@ mod tests {
                 way_id: 2,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },

@@ -3,7 +3,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile};
+use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes};
 use itinera_server::{AppState, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -23,7 +23,7 @@ fn node(id: u32, lat: f64, lon: f64) -> Node {
 
 /// Bidirectional edge pair, both directions carrying the same name and way id.
 fn bidi(from: u32, to: u32, distance_m: f64, way_id: i64, name: &str) -> Vec<Edge> {
-    let edge = |from: u32, to: u32| Edge {
+    let edge = |from: u32, to: u32, runs_against_way: bool| Edge {
         from: NodeId(from),
         to: NodeId(to),
         distance_m,
@@ -31,10 +31,12 @@ fn bidi(from: u32, to: u32, distance_m: f64, way_id: i64, name: &str) -> Vec<Edg
         way_id,
         road_class: 5,
         oneway: false,
+        runs_against_way,
+        open_to: TravelModes::ALL,
         name: Some(name.to_string()),
         geometry: Vec::new(),
     };
-    vec![edge(from, to), edge(to, from)]
+    vec![edge(from, to, false), edge(to, from, true)]
 }
 
 /// Diamond graph with a named road on each side.

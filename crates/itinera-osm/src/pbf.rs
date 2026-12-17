@@ -62,6 +62,10 @@ pub fn parse_pbf(path: &Path) -> Result<(Graph, ImportStats), OsmError> {
                         .find(|(k, _)| k == "restriction")
                         .map(|(_, v)| v.clone())
                         .unwrap_or_default();
+                    let except = tags
+                        .iter()
+                        .find(|(k, _)| k == "except")
+                        .map(|(_, v)| v.clone());
 
                     let mut from_way = 0i64;
                     let mut to_way = 0i64;
@@ -84,6 +88,7 @@ pub fn parse_pbf(path: &Path) -> Result<(Graph, ImportStats), OsmError> {
                             to_way,
                             via_node,
                             restriction_type,
+                            except,
                         });
                     }
                 }
@@ -116,7 +121,7 @@ fn to_io_error(error: osmpbf::Error) -> OsmError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use itinera_graph::{Edge, NodeId};
+    use itinera_graph::{DirectedWay, Edge, NodeId, TravelMode};
 
     const MONACO_LEFT: f64 = 7.40;
     const MONACO_RIGHT: f64 = 7.45;
@@ -263,6 +268,8 @@ mod tests {
             "from",
             "via",
             "to",
+            "except",
+            "bicycle",
         ];
         let [
             highway,
@@ -274,6 +281,7 @@ mod tests {
             no_left_turn,
         ] = [1, 2, 3, 4, 5, 6, 7];
         let [from, via, to] = [8, 9, 10];
+        let [except, bicycle] = [11, 12];
         let [node_member, way_member] = [0, 1];
 
         let string_table: Vec<u8> = strings
@@ -290,8 +298,8 @@ mod tests {
         ways.extend(pbf_way(101, &[highway], &[primary], &[3, 4]));
 
         let mut relation = varint_field(1, 1000);
-        relation.extend(packed_field(2, &[type_key, restriction]));
-        relation.extend(packed_field(3, &[restriction, no_left_turn]));
+        relation.extend(packed_field(2, &[type_key, restriction, except]));
+        relation.extend(packed_field(3, &[restriction, no_left_turn, bicycle]));
         relation.extend(packed_field(8, &[from, via, to]));
         relation.extend(delta_field(9, &[101, 3, 100]));
         relation.extend(packed_field(10, &[way_member, node_member, way_member]));
@@ -307,9 +315,13 @@ mod tests {
         let graph = parse_written_pbf("roads", &file);
 
         assert_eq!(graph.num_nodes(), 3);
-        assert_eq!(graph.num_edges(), 3);
+        assert_eq!(graph.num_edges(), 4);
         let osm_id = |id: NodeId| graph.nodes[id.0 as usize].osm_id;
-        let bent_road: Vec<&Edge> = graph.edges.iter().filter(|e| e.way_id == 100).collect();
+        let bent_road: Vec<&Edge> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.way_id == 100 && edge.open_to.contains(TravelMode::Car))
+            .collect();
         assert_eq!(bent_road.len(), 1);
         assert_eq!(osm_id(bent_road[0].from), 3);
         assert_eq!(osm_id(bent_road[0].to), 1);
@@ -318,8 +330,14 @@ mod tests {
         assert!((bent_road[0].geometry[0].lon - 2.01).abs() < 1e-9);
 
         let junction = bent_road[0].from;
-        assert!(graph.turn_is_banned(junction, 101, 100));
-        assert!(!graph.turn_is_banned(junction, 100, 101));
+        // way 101 starts at the junction, and way 100 is driven against its drawn direction
+        let onto_bent_road = (DirectedWay::new(101, true), bent_road[0].directed_way());
+        let off_bent_road = (DirectedWay::new(100, false), DirectedWay::new(101, false));
+        let is_banned =
+            |(from_way, to_way), mode| graph.turn_is_banned(junction, from_way, to_way, mode);
+        assert!(is_banned(onto_bent_road, TravelMode::Car));
+        assert!(!is_banned(off_bent_road, TravelMode::Car));
+        assert!(!is_banned(onto_bent_road, TravelMode::Bicycle));
     }
 
     #[test]

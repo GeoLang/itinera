@@ -171,7 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let ch_data = std::fs::read(&ch_file)?;
                 let ch = itinera_core::ContractionHierarchy::from_bytes(&ch_data)?;
                 println!("CH loaded: {} edges", ch.graph.num_edges());
-                state = state.with_ch(ch);
+                state = state.with_ch(ch)?;
             }
 
             let app = itinera_server::router(state);
@@ -193,8 +193,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let src_coord = parse_coord(&from)?;
             let dst_coord = parse_coord(&to)?;
 
-            let source = g.snap_within_coverage("origin", src_coord)?;
-            let target = g.snap_within_coverage("destination", dst_coord)?;
+            let source = g.snap_within_coverage("origin", src_coord, &profile)?;
+            let target = g.snap_within_coverage("destination", dst_coord, &profile)?;
 
             let start = Instant::now();
             let route = match algorithm.as_str() {
@@ -230,7 +230,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let g = itinera_graph::Graph::from_bytes(&data)?;
 
             let coord = parse_coord(&center)?;
-            let source = g.snap_within_coverage("center", coord)?;
+            let source = g.snap_within_coverage("center", coord, &profile)?;
 
             let start = Instant::now();
             let result = itinera_core::isochrone(

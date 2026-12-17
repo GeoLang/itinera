@@ -9,8 +9,40 @@ pub enum TravelMode {
     Truck,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TravelModes(u8);
+
+impl TravelModes {
+    pub const ALL: Self = Self(0b1111);
+
+    #[must_use]
+    pub fn matching(is_included: impl Fn(TravelMode) -> bool) -> Self {
+        let every_mode = [
+            TravelMode::Car,
+            TravelMode::Bicycle,
+            TravelMode::Pedestrian,
+            TravelMode::Truck,
+        ];
+        Self(
+            every_mode
+                .into_iter()
+                .filter(|&mode| is_included(mode))
+                .fold(0, |bits, mode| bits | Self::bit(mode)),
+        )
+    }
+
+    #[must_use]
+    pub fn contains(self, mode: TravelMode) -> bool {
+        self.0 & Self::bit(mode) != 0
+    }
+
+    fn bit(mode: TravelMode) -> u8 {
+        1 << mode as u8
+    }
+}
+
 /// Speed profile mapping road classes to speeds (km/h).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeedProfile {
     pub mode: TravelMode,
     /// Speeds indexed by road_class (1-based, index 0 unused).

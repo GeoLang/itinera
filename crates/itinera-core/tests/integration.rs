@@ -4,7 +4,7 @@ use itinera_core::{
     ContractionHierarchy, DEFAULT_CONCAVITY, Route, StepManeuver, astar, dijkstra, isochrone,
     route_from_edges,
 };
-use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TurnRestriction};
+use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes, TurnRestriction};
 use itinera_osm::OsmImporter;
 
 /// Build a grid graph for testing:
@@ -43,6 +43,8 @@ fn grid_3x3() -> Graph {
             way_id: *way_id,
             road_class: 5,
             oneway: false,
+            runs_against_way: false,
+            open_to: TravelModes::ALL,
             name: None,
             geometry: Vec::new(),
         });
@@ -54,6 +56,8 @@ fn grid_3x3() -> Graph {
             way_id: *way_id,
             road_class: 5,
             oneway: false,
+            runs_against_way: false,
+            open_to: TravelModes::ALL,
             name: None,
             geometry: Vec::new(),
         });
@@ -99,6 +103,8 @@ fn linear_5() -> Graph {
             way_id: i as i64 + 1,
             road_class: 5,
             oneway: true,
+            runs_against_way: false,
+            open_to: TravelModes::ALL,
             name: Some(format!("Road {}", i + 1)),
             geometry: Vec::new(),
         })
@@ -147,7 +153,7 @@ fn test_ch_gives_same_cost_as_dijkstra() {
 
     let ch = ContractionHierarchy::build(&g, &profile);
     let d_route = dijkstra(&g, NodeId(0), NodeId(8), &profile).unwrap();
-    let ch_route = ch.query(NodeId(0), NodeId(8), &profile).unwrap();
+    let ch_route = ch.query(NodeId(0), NodeId(8)).unwrap();
 
     assert!((d_route.duration_s - ch_route.duration_s).abs() < 0.1);
 }
@@ -256,8 +262,8 @@ fn test_ch_serialization_roundtrip() {
     let bytes = ch.to_bytes();
     let ch2 = ContractionHierarchy::from_bytes(&bytes).unwrap();
 
-    let r1 = ch.query(NodeId(0), NodeId(4), &profile);
-    let r2 = ch2.query(NodeId(0), NodeId(4), &profile);
+    let r1 = ch.query(NodeId(0), NodeId(4));
+    let r2 = ch2.query(NodeId(0), NodeId(4));
 
     assert_eq!(r1.is_some(), r2.is_some());
     if let (Some(r1), Some(r2)) = (r1, r2) {
@@ -275,18 +281,23 @@ fn a_graph_file_is_not_read_as_a_contraction_hierarchy() {
 }
 
 #[test]
-fn version_3_files_are_refused_with_the_rebuild_command() {
-    let graph_error = Graph::from_bytes(b"itinera-graph-v3").unwrap_err();
-    let hierarchy_error = ContractionHierarchy::from_bytes(b"itinera-ch-v3").unwrap_err();
+fn version_3_and_4_files_are_refused_with_the_rebuild_command() {
+    for version in [3, 4] {
+        let graph_error =
+            Graph::from_bytes(format!("itinera-graph-v{version}").as_bytes()).unwrap_err();
+        let hierarchy_error =
+            ContractionHierarchy::from_bytes(format!("itinera-ch-v{version}").as_bytes())
+                .unwrap_err();
 
-    assert!(
-        graph_error.to_string().contains("itinera import"),
-        "{graph_error}"
-    );
-    assert!(
-        hierarchy_error.to_string().contains("itinera preprocess"),
-        "{hierarchy_error}"
-    );
+        assert!(
+            graph_error.to_string().contains("itinera import"),
+            "{graph_error}"
+        );
+        assert!(
+            hierarchy_error.to_string().contains("itinera preprocess"),
+            "{hierarchy_error}"
+        );
+    }
 }
 
 #[test]
@@ -344,6 +355,8 @@ fn test_bicycle_avoids_motorway() {
             way_id: 1,
             road_class: 1,
             oneway: true,
+            runs_against_way: false,
+            open_to: TravelModes::ALL,
             name: None,
             geometry: Vec::new(),
         },
@@ -355,6 +368,8 @@ fn test_bicycle_avoids_motorway() {
             way_id: 2,
             road_class: 7,
             oneway: true,
+            runs_against_way: false,
+            open_to: TravelModes::ALL,
             name: None,
             geometry: Vec::new(),
         },
@@ -366,6 +381,8 @@ fn test_bicycle_avoids_motorway() {
             way_id: 3,
             road_class: 7,
             oneway: true,
+            runs_against_way: false,
+            open_to: TravelModes::ALL,
             name: None,
             geometry: Vec::new(),
         },
@@ -433,23 +450,6 @@ fn test_speed_profile_from_name() {
     assert!(SpeedProfile::from_name("helicopter").is_none());
 }
 
-#[test]
-fn test_turn_restriction_check() {
-    use itinera_graph::turn::RestrictionType;
-
-    let mut g = grid_3x3();
-    g.restrictions.push(TurnRestriction {
-        via_node: NodeId(1),
-        from_way: 1,
-        to_way: 2,
-        restriction_type: RestrictionType::No,
-    });
-
-    assert!(g.is_turn_restricted(NodeId(1), 1, 2));
-    assert!(!g.is_turn_restricted(NodeId(1), 1, 3));
-    assert!(!g.is_turn_restricted(NodeId(2), 1, 2));
-}
-
 fn banned_left_junction() -> Graph {
     let nodes = vec![
         Node {
@@ -482,6 +482,8 @@ fn banned_left_junction() -> Graph {
             way_id: 1,
             road_class: 5,
             oneway: true,
+            runs_against_way: false,
+            open_to: TravelModes::ALL,
             name: None,
             geometry: Vec::new(),
         },
@@ -493,6 +495,8 @@ fn banned_left_junction() -> Graph {
             way_id: 2,
             road_class: 5,
             oneway: true,
+            runs_against_way: false,
+            open_to: TravelModes::ALL,
             name: None,
             geometry: Vec::new(),
         },
@@ -504,6 +508,8 @@ fn banned_left_junction() -> Graph {
             way_id: 3,
             road_class: 5,
             oneway: true,
+            runs_against_way: false,
+            open_to: TravelModes::ALL,
             name: None,
             geometry: Vec::new(),
         },
@@ -515,16 +521,20 @@ fn banned_left_junction() -> Graph {
             way_id: 4,
             road_class: 5,
             oneway: true,
+            runs_against_way: false,
+            open_to: TravelModes::ALL,
             name: None,
             geometry: Vec::new(),
         },
     ];
     let mut g = Graph::build(nodes, edges);
-    g.restrictions.push(TurnRestriction {
+    g.add_restriction(TurnRestriction {
         via_node: NodeId(1),
         from_way: 1,
         to_way: 2,
         restriction_type: itinera_graph::turn::RestrictionType::No,
+        is_straight_on: false,
+        applies_to: TravelModes::ALL,
     });
     g
 }
@@ -548,7 +558,7 @@ fn test_ch_route_uses_edge_lengths() {
     let g = linear_5();
     let profile = SpeedProfile::car();
     let ch = ContractionHierarchy::build(&g, &profile);
-    let route = ch.query(NodeId(0), NodeId(4), &profile).unwrap();
+    let route = ch.query(NodeId(0), NodeId(4)).unwrap();
 
     assert!((route.distance_m - 2000.0).abs() < 1e-6);
     assert_eq!(route.steps.len(), 5);
@@ -559,7 +569,7 @@ fn test_ch_same_node_query() {
     let g = grid_3x3();
     let profile = SpeedProfile::car();
     let ch = ContractionHierarchy::build(&g, &profile);
-    let route = ch.query(NodeId(4), NodeId(4), &profile).unwrap();
+    let route = ch.query(NodeId(4), NodeId(4)).unwrap();
     assert_eq!(route.duration_s, 0.0);
     assert_eq!(route.node_ids, vec![4]);
 }
@@ -581,8 +591,14 @@ fn route_with_each_algorithm(graph: &Graph, from: NodeId, to: NodeId) -> [Route;
     [
         dijkstra(graph, from, to, &profile).unwrap(),
         astar(graph, from, to, &profile).unwrap(),
-        hierarchy.query(from, to, &profile).unwrap(),
+        hierarchy.query(from, to).unwrap(),
     ]
+}
+
+fn imported(xml: &str) -> Graph {
+    let mut importer = OsmImporter::new();
+    importer.parse_xml(xml.as_bytes()).unwrap();
+    importer.build_graph().unwrap().0
 }
 
 const BENT_ROADS: &str = r#"<osm version="0.6">
@@ -613,9 +629,7 @@ const BENT_ROADS: &str = r#"<osm version="0.6">
 
 #[test]
 fn a_route_follows_the_bends_of_a_two_way_road_in_both_directions() {
-    let mut importer = OsmImporter::new();
-    importer.parse_xml(BENT_ROADS.as_bytes()).unwrap();
-    let (graph, _) = importer.build_graph().unwrap();
+    let graph = imported(BENT_ROADS);
     let eastward = vec![
         Coord::new(48.00, 2.00),
         Coord::new(47.99, 2.01),
@@ -664,6 +678,8 @@ fn parallel_roads() -> Graph {
         way_id,
         road_class,
         oneway: true,
+        runs_against_way: false,
+        open_to: TravelModes::ALL,
         name: Some(name.to_string()),
         geometry: vec![bend],
     };
@@ -698,12 +714,137 @@ fn a_route_over_the_faster_of_two_parallel_roads_describes_that_road() {
 #[test]
 fn a_turn_ban_after_the_faster_parallel_road_moves_the_whole_route_to_the_slower_one() {
     let mut graph = parallel_roads();
-    graph.restrictions.push(TurnRestriction {
+    graph.add_restriction(TurnRestriction {
         via_node: NodeId(1),
         from_way: 2,
         to_way: 3,
         restriction_type: itinera_graph::turn::RestrictionType::No,
+        is_straight_on: false,
+        applies_to: TravelModes::ALL,
     });
 
     assert_first_road(&graph, "Village Street", 1001.0, Coord::new(48.001, 2.005));
+}
+
+#[test]
+fn a_car_route_goes_around_a_private_road() {
+    let graph = imported(
+        r#"<osm version="0.6">
+  <node id="1" lat="48.00" lon="2.00"/>
+  <node id="2" lat="48.00" lon="2.01"/>
+  <node id="3" lat="48.01" lon="2.005"/>
+  <way id="100">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <tag k="highway" v="service"/>
+    <tag k="access" v="private"/>
+  </way>
+  <way id="101">
+    <nd ref="1"/>
+    <nd ref="3"/>
+    <nd ref="2"/>
+    <tag k="highway" v="service"/>
+  </way>
+</osm>"#,
+    );
+    let [west, east, north] =
+        [(48.00, 2.00), (48.00, 2.01), (48.01, 2.005)].map(|(lat, lon)| Coord::new(lat, lon));
+    let from = graph.nearest_node(west).unwrap();
+    let to = graph.nearest_node(east).unwrap();
+
+    for route in route_with_each_algorithm(&graph, from, to) {
+        assert_eq!(route.geometry, vec![west, north, east]);
+    }
+}
+
+#[test]
+fn walkers_go_both_ways_along_a_one_way_street_and_cars_do_not() {
+    let graph = imported(
+        r#"<osm version="0.6">
+  <node id="1" lat="48.00" lon="2.00"/>
+  <node id="2" lat="48.00" lon="2.01"/>
+  <way id="100">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <tag k="highway" v="residential"/>
+    <tag k="oneway" v="yes"/>
+  </way>
+</osm>"#,
+    );
+    let start = graph.nearest_node(Coord::new(48.00, 2.00)).unwrap();
+    let end = graph.nearest_node(Coord::new(48.00, 2.01)).unwrap();
+
+    for (profile, returns) in [
+        (SpeedProfile::car(), false),
+        (SpeedProfile::bicycle(), false),
+        (SpeedProfile::pedestrian(), true),
+    ] {
+        let hierarchy = ContractionHierarchy::build(&graph, &profile);
+        assert!(dijkstra(&graph, start, end, &profile).is_ok());
+        assert!(hierarchy.query(start, end).is_some());
+        assert_eq!(dijkstra(&graph, end, start, &profile).is_ok(), returns);
+        assert_eq!(hierarchy.query(end, start).is_some(), returns);
+    }
+}
+
+#[test]
+fn a_route_drives_straight_on_past_a_no_u_turn_along_the_same_way() {
+    let graph = imported(
+        r#"<osm version="0.6">
+  <node id="1" lat="48.00" lon="2.00"/>
+  <node id="2" lat="48.00" lon="2.01"/>
+  <node id="3" lat="48.00" lon="2.02"/>
+  <node id="4" lat="48.01" lon="2.01"/>
+  <way id="100">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <nd ref="3"/>
+    <tag k="highway" v="primary"/>
+  </way>
+  <way id="101">
+    <nd ref="2"/>
+    <nd ref="4"/>
+    <tag k="highway" v="primary"/>
+  </way>
+  <relation id="1000">
+    <member type="way" ref="100" role="from"/>
+    <member type="node" ref="2" role="via"/>
+    <member type="way" ref="100" role="to"/>
+    <tag k="type" v="restriction"/>
+    <tag k="restriction" v="no_u_turn"/>
+  </relation>
+</osm>"#,
+    );
+    let road = [2.00, 2.01, 2.02].map(|lon| Coord::new(48.00, lon));
+    let from = graph.nearest_node(road[0]).unwrap();
+    let to = graph.nearest_node(road[2]).unwrap();
+
+    for route in route_with_each_algorithm(&graph, from, to) {
+        assert_eq!(route.geometry, road);
+    }
+}
+
+#[test]
+fn a_hierarchy_matches_only_the_graph_it_was_built_from() {
+    let graph = grid_3x3();
+    let hierarchy = ContractionHierarchy::build(&graph, &SpeedProfile::car());
+    let hierarchy = ContractionHierarchy::from_bytes(&hierarchy.to_bytes()).unwrap();
+    assert!(hierarchy.was_built_from(&graph));
+
+    let mut other_length = graph.clone();
+    other_length.edges[0].distance_m += 1.0;
+    assert!(!hierarchy.was_built_from(&other_length));
+
+    let mut other_turns = graph.clone();
+    other_turns.add_restriction(TurnRestriction {
+        via_node: NodeId(1),
+        from_way: 1,
+        to_way: 2,
+        restriction_type: itinera_graph::turn::RestrictionType::No,
+        is_straight_on: false,
+        applies_to: TravelModes::ALL,
+    });
+    assert!(!hierarchy.was_built_from(&other_turns));
+
+    assert!(!hierarchy.was_built_from(&linear_5()));
 }

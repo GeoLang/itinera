@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use rstar::{RTree, primitives::GeomWithData};
@@ -5,19 +6,24 @@ use serde::{Deserialize, Serialize};
 
 use crate::turn::RestrictionType;
 use crate::{
-    BoundingBox, Coord, Edge, EdgeId, Node, NodeId, SavedFile, SavedFileError, SpeedProfile,
-    TurnRestriction,
+    BoundingBox, Coord, DirectedWay, Edge, Node, NodeId, SavedFile, SavedFileError, SpeedProfile,
+    TravelMode, TurnRestriction,
 };
 
-type IndexedPoint = GeomWithData<[f64; 2], u32>;
+type IndexedPoint = GeomWithData<[f64; 3], u32>;
 
 const GRAPH_FILE: SavedFile = SavedFile {
-    magic: "itinera-graph-v4",
+    magic: "itinera-graph-v5",
     rebuild_command: "itinera import",
 };
 
 fn empty_network() -> String {
     "the loaded road network is empty".to_string()
+}
+
+fn on_unit_sphere(coord: Coord) -> [f64; 3] {
+    let (lat, lon) = (coord.lat.to_radians(), coord.lon.to_radians());
+    [lat.cos() * lon.cos(), lat.cos() * lon.sin(), lat.sin()]
 }
 
 /// Compressed Sparse Row (CSR) graph for fast adjacency traversal.
@@ -40,8 +46,7 @@ pub struct Graph {
     /// Reverse CSR offset array: `rev_offsets[i]` is the start index of node i's
     /// incoming edges in `rev_edge_indices`. Length = nodes.len() + 1.
     pub rev_offsets: Vec<u32>,
-    /// Turn restrictions indexed by via_node.
-    pub restrictions: Vec<TurnRestriction>,
+    pub restrictions: BTreeMap<NodeId, Vec<TurnRestriction>>,
     pub declared_bounds: Option<BoundingBox>,
     /// Spatial index for `nearest_node`. Built once; skipped in serde.
     #[serde(skip)]
@@ -121,7 +126,7 @@ impl Graph {
             offsets,
             rev_edge_indices,
             rev_offsets,
-            restrictions: Vec::new(),
+            restrictions: BTreeMap::new(),
             declared_bounds: None,
             rtree: OnceLock::new(),
             node_coverage: OnceLock::new(),
@@ -129,35 +134,6 @@ impl Graph {
         let _ = graph.spatial_index();
         let _ = graph.coverage();
         graph
-    }
-
-    /// Rebuild the reverse CSR index. Call after adding shortcuts.
-    pub fn rebuild_reverse_index(&mut self) {
-        let n = self.nodes.len();
-        let mut rev_offsets = vec![0u32; n + 1];
-        for edge in &self.edges {
-            let tgt = edge.to.0 as usize;
-            if tgt < n {
-                rev_offsets[tgt + 1] += 1;
-            }
-        }
-        for i in 1..=n {
-            rev_offsets[i] += rev_offsets[i - 1];
-        }
-
-        let mut rev_edge_indices = vec![0u32; self.edges.len()];
-        let mut rev_pos = rev_offsets.clone();
-        for (idx, edge) in self.edges.iter().enumerate() {
-            let tgt = edge.to.0 as usize;
-            if tgt < n {
-                let pos = rev_pos[tgt] as usize;
-                rev_edge_indices[pos] = idx as u32;
-                rev_pos[tgt] += 1;
-            }
-        }
-
-        self.rev_offsets = rev_offsets;
-        self.rev_edge_indices = rev_edge_indices;
     }
 
     /// Number of nodes.
@@ -209,7 +185,7 @@ impl Graph {
     #[must_use]
     pub fn nearest_node(&self, coord: Coord) -> Option<NodeId> {
         self.spatial_index()
-            .nearest_neighbor(&[coord.lat, coord.lon])
+            .nearest_neighbor(&on_unit_sphere(coord))
             .map(|p| NodeId(p.data))
     }
 
@@ -230,7 +206,12 @@ impl Graph {
         })
     }
 
-    pub fn snap_within_coverage(&self, label: &str, coord: Coord) -> Result<NodeId, String> {
+    pub fn snap_within_coverage(
+        &self,
+        label: &str,
+        coord: Coord,
+        profile: &SpeedProfile,
+    ) -> Result<NodeId, String> {
         let coverage = self.coverage().ok_or_else(empty_network)?;
         if !coverage.contains(coord) {
             return Err(format!(
@@ -243,7 +224,22 @@ impl Graph {
                 coverage.max_lat
             ));
         }
-        self.nearest_node(coord).ok_or_else(empty_network)
+        self.spatial_index()
+            .nearest_neighbor_iter(&on_unit_sphere(coord))
+            .map(|point| NodeId(point.data))
+            .find(|&node| self.has_road_open_to(node, profile))
+            .ok_or_else(|| {
+                format!(
+                    "the loaded road network has no road open to the {:?} profile",
+                    profile.mode
+                )
+            })
+    }
+
+    fn has_road_open_to(&self, node: NodeId, profile: &SpeedProfile) -> bool {
+        let is_open = |edge: &Edge| self.edge_weight(edge, profile) < f64::INFINITY;
+        self.outgoing_edges(node).iter().any(is_open)
+            || self.incoming_edges(node).into_iter().any(is_open)
     }
 
     fn spatial_index(&self) -> &RTree<IndexedPoint> {
@@ -251,48 +247,61 @@ impl Graph {
             RTree::bulk_load(
                 self.nodes
                     .iter()
-                    .map(|n| GeomWithData::new([n.coord.lat, n.coord.lon], n.id.0))
+                    .map(|n| GeomWithData::new(on_unit_sphere(n.coord), n.id.0))
                     .collect(),
             )
         })
     }
 
-    /// Check if a turn from `from_way` to `to_way` at `via_node` is restricted.
-    #[must_use]
-    pub fn is_turn_restricted(&self, via_node: NodeId, from_way: i64, to_way: i64) -> bool {
-        self.restrictions.iter().any(|r| {
-            r.via_node == via_node
-                && r.from_way == from_way
-                && r.to_way == to_way
-                && r.restriction_type == RestrictionType::No
-        })
+    pub fn add_restriction(&mut self, restriction: TurnRestriction) {
+        self.restrictions
+            .entry(restriction.via_node)
+            .or_default()
+            .push(restriction);
     }
 
-    /// Whether the turn `from_way` → `to_way` at `via` is forbidden.
-    ///
-    /// Incoming way `0` means no previous way (start of search): never banned.
-    /// `Only` restrictions at `(via, from_way)` ban every `to_way` except the named one.
     #[must_use]
-    pub fn turn_is_banned(&self, via: NodeId, from_way: i64, to_way: i64) -> bool {
-        if from_way == 0 || to_way == 0 {
+    pub fn way_if_turns_are_restricted(&self, node: NodeId, way: DirectedWay) -> DirectedWay {
+        // searches visit a node once for each way they keep, so most nodes keep none
+        if self.restrictions.contains_key(&node) {
+            way
+        } else {
+            DirectedWay::NONE
+        }
+    }
+
+    /// Whether `mode` may not turn from `from` onto `to` at `via`.
+    ///
+    /// `Only` restrictions ban every turn from their `from_way` except the named one.
+    #[must_use]
+    pub fn turn_is_banned(
+        &self,
+        via: NodeId,
+        from: DirectedWay,
+        to: DirectedWay,
+        mode: TravelMode,
+    ) -> bool {
+        if from == DirectedWay::NONE || to == DirectedWay::NONE {
             return false;
         }
+        let Some(restrictions) = self.restrictions.get(&via) else {
+            return false;
+        };
 
         let mut has_only = false;
         let mut only_allows = false;
-        for r in &self.restrictions {
-            if r.via_node != via || r.from_way != from_way {
+        for restriction in restrictions {
+            if !restriction.applies_after(from, mode) {
                 continue;
             }
-            match r.restriction_type {
-                RestrictionType::No if r.to_way == to_way => return true,
+            let names_turn = restriction.names_turn(from, to);
+            match restriction.restriction_type {
+                RestrictionType::No if names_turn => return true,
+                RestrictionType::No => {}
                 RestrictionType::Only => {
                     has_only = true;
-                    if r.to_way == to_way {
-                        only_allows = true;
-                    }
+                    only_allows |= names_turn;
                 }
-                RestrictionType::No => {}
             }
         }
         has_only && !only_allows
@@ -302,35 +311,11 @@ impl Graph {
     #[must_use]
     pub fn edge_weight(&self, edge: &Edge, profile: &SpeedProfile) -> f64 {
         let speed = profile.speed_for_class(edge.road_class);
-        if speed <= 0.0 {
+        if speed <= 0.0 || !edge.open_to.contains(profile.mode) {
             return f64::INFINITY;
         }
         // distance_m / (speed_kmh * 1000 / 3600) = distance_m * 3.6 / speed_kmh
         edge.distance_m * 3.6 / speed
-    }
-
-    /// Add an edge to the graph (for building incrementally, e.g. CH shortcuts).
-    /// Note: call `rebuild_reverse_index()` after all shortcuts are added.
-    pub fn add_shortcut(
-        &mut self,
-        from: NodeId,
-        to: NodeId,
-        distance_m: f64,
-        duration_s: f64,
-    ) -> EdgeId {
-        let id = EdgeId(self.edges.len() as u32);
-        self.edges.push(Edge {
-            from,
-            to,
-            distance_m,
-            duration_s,
-            way_id: -1,
-            road_class: 0,
-            oneway: true,
-            name: None,
-            geometry: Vec::new(),
-        });
-        id
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -345,6 +330,7 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TravelModes;
 
     fn sample_graph() -> Graph {
         let nodes = vec![
@@ -374,6 +360,8 @@ mod tests {
                 way_id: 100,
                 road_class: 5,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("Rue de Rivoli".to_string()),
                 geometry: Vec::new(),
             },
@@ -385,6 +373,8 @@ mod tests {
                 way_id: 101,
                 road_class: 3,
                 oneway: false,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("Avenue des Champs-Élysées".to_string()),
                 geometry: Vec::new(),
             },
@@ -396,6 +386,8 @@ mod tests {
                 way_id: 102,
                 road_class: 4,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: Vec::new(),
             },
@@ -458,27 +450,98 @@ mod tests {
     #[test]
     fn test_turn_is_banned_no_and_only() {
         let mut g = sample_graph();
-        g.restrictions.push(crate::TurnRestriction {
+        g.add_restriction(crate::TurnRestriction {
             via_node: NodeId(1),
             from_way: 100,
             to_way: 101,
             restriction_type: RestrictionType::No,
+            is_straight_on: false,
+            applies_to: TravelModes::ALL,
         });
-        g.restrictions.push(crate::TurnRestriction {
+        g.add_restriction(crate::TurnRestriction {
             via_node: NodeId(0),
             from_way: 200,
             to_way: 201,
             restriction_type: RestrictionType::Only,
+            is_straight_on: false,
+            applies_to: TravelModes::ALL,
         });
 
-        assert!(g.turn_is_banned(NodeId(1), 100, 101));
-        assert!(!g.turn_is_banned(NodeId(1), 100, 102));
-        assert!(!g.turn_is_banned(NodeId(1), 0, 101));
-        assert!(!g.turn_is_banned(NodeId(1), 100, 0));
+        let along = |way_id: i64| DirectedWay::new(way_id, false);
+        let is_banned = |via: u32, from: DirectedWay, to: DirectedWay| {
+            g.turn_is_banned(NodeId(via), from, to, TravelMode::Car)
+        };
+        assert!(is_banned(1, along(100), along(101)));
+        assert!(!is_banned(1, along(100), along(102)));
+        assert!(!is_banned(1, DirectedWay::NONE, along(101)));
+        assert!(!is_banned(1, along(100), DirectedWay::NONE));
 
-        assert!(!g.turn_is_banned(NodeId(0), 200, 201));
-        assert!(g.turn_is_banned(NodeId(0), 200, 202));
-        assert!(!g.turn_is_banned(NodeId(0), 0, 202));
+        assert!(!is_banned(0, along(200), along(201)));
+        assert!(is_banned(0, along(200), along(202)));
+        assert!(!is_banned(0, DirectedWay::NONE, along(202)));
+    }
+
+    fn one_restriction(
+        from_way: i64,
+        to_way: i64,
+        restriction_type: RestrictionType,
+        is_straight_on: bool,
+        applies_to: TravelModes,
+    ) -> Graph {
+        let mut graph = sample_graph();
+        graph.add_restriction(TurnRestriction {
+            via_node: NodeId(1),
+            from_way,
+            to_way,
+            restriction_type,
+            is_straight_on,
+            applies_to,
+        });
+        graph
+    }
+
+    #[test]
+    fn a_restriction_from_a_way_onto_itself_covers_one_of_turning_back_and_straight_on() {
+        for way_id in [100, -100] {
+            let along = DirectedWay::new(way_id, false);
+            let against = DirectedWay::new(way_id, true);
+            for (restriction_type, is_straight_on, turning_back_is_banned) in [
+                (RestrictionType::No, false, true),
+                (RestrictionType::No, true, false),
+                (RestrictionType::Only, true, true),
+                (RestrictionType::Only, false, false),
+            ] {
+                let graph = one_restriction(
+                    way_id,
+                    way_id,
+                    restriction_type,
+                    is_straight_on,
+                    TravelModes::ALL,
+                );
+                let is_banned =
+                    |from, to| graph.turn_is_banned(NodeId(1), from, to, TravelMode::Car);
+
+                assert_eq!(is_banned(along, against), turning_back_is_banned);
+                assert_eq!(is_banned(against, along), turning_back_is_banned);
+                assert_eq!(is_banned(along, along), !turning_back_is_banned);
+                assert_eq!(is_banned(against, against), !turning_back_is_banned);
+            }
+        }
+    }
+
+    #[test]
+    fn a_restriction_bans_only_the_modes_it_applies_to() {
+        let graph = one_restriction(
+            100,
+            101,
+            RestrictionType::No,
+            false,
+            TravelModes::matching(|mode| mode == TravelMode::Truck),
+        );
+        let (from, to) = (DirectedWay::new(100, false), DirectedWay::new(101, false));
+
+        assert!(graph.turn_is_banned(NodeId(1), from, to, TravelMode::Truck));
+        assert!(!graph.turn_is_banned(NodeId(1), from, to, TravelMode::Car));
     }
 
     #[test]
@@ -527,7 +590,7 @@ mod tests {
         let graph = sample_graph();
 
         let error = graph
-            .snap_within_coverage("origin", Coord::new(43.647, -79.41))
+            .snap_within_coverage("origin", Coord::new(43.647, -79.41), &SpeedProfile::car())
             .unwrap_err();
 
         assert_eq!(
@@ -542,10 +605,70 @@ mod tests {
         let graph = sample_graph();
 
         let node = graph
-            .snap_within_coverage("origin", Coord::new(48.8567, 2.3523))
+            .snap_within_coverage("origin", Coord::new(48.8567, 2.3523), &SpeedProfile::car())
             .unwrap();
 
         assert_eq!(node, NodeId(0));
+    }
+
+    fn two_node_road(id: u32, lat: f64, lon: f64, road_class: u8) -> (Vec<Node>, Edge) {
+        let nodes = [(id, lon), (id + 1, lon + 0.0001)]
+            .map(|(id, lon)| Node {
+                id: NodeId(id),
+                coord: Coord::new(lat, lon),
+                osm_id: i64::from(id),
+            })
+            .to_vec();
+        let edge = Edge {
+            from: NodeId(id),
+            to: NodeId(id + 1),
+            distance_m: 10.0,
+            duration_s: 0.0,
+            way_id: i64::from(id) + 1,
+            road_class,
+            oneway: true,
+            runs_against_way: false,
+            open_to: TravelModes::ALL,
+            name: None,
+            geometry: Vec::new(),
+        };
+        (nodes, edge)
+    }
+
+    #[test]
+    fn snapping_picks_the_nearest_node_in_metres_at_high_latitude() {
+        // at 60 degrees north, 0.00108 degrees of longitude is 60 m and 0.0009 of latitude is 100 m
+        let (mut nodes, north) = two_node_road(0, 60.0009, 10.0, 7);
+        let (east_nodes, east) = two_node_road(2, 60.0, 10.00108, 7);
+        nodes.extend(east_nodes);
+        let graph = Graph::build(nodes, vec![north, east]);
+        let point = Coord::new(60.0, 10.0);
+
+        assert_eq!(graph.nearest_node(point), Some(NodeId(2)));
+        assert_eq!(
+            graph.snap_within_coverage("origin", point, &SpeedProfile::car()),
+            Ok(NodeId(2))
+        );
+    }
+
+    #[test]
+    fn snapping_skips_nodes_with_no_road_the_profile_may_use() {
+        let (mut nodes, motorway) = two_node_road(0, 48.0, 2.0, 1);
+        let (street_nodes, street) = two_node_road(2, 48.001, 2.0, 7);
+        nodes.extend(street_nodes);
+        let graph = Graph::build(nodes, vec![motorway.clone(), street]);
+        let point = Coord::new(48.0, 2.0);
+        let snap = |profile: SpeedProfile| graph.snap_within_coverage("origin", point, &profile);
+
+        assert_eq!(snap(SpeedProfile::car()), Ok(NodeId(0)));
+        assert_eq!(snap(SpeedProfile::pedestrian()), Ok(NodeId(2)));
+
+        let (motorway_nodes, _) = two_node_road(0, 48.0, 2.0, 1);
+        let motorway_only = Graph::build(motorway_nodes, vec![motorway]);
+        assert_eq!(
+            motorway_only.snap_within_coverage("origin", point, &SpeedProfile::pedestrian()),
+            Err("the loaded road network has no road open to the Pedestrian profile".to_string())
+        );
     }
 
     #[test]

@@ -20,7 +20,7 @@ pub fn dijkstra(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use itinera_graph::{Coord, Edge, Node};
+    use itinera_graph::{Coord, Edge, Node, TravelModes};
 
     fn test_graph() -> Graph {
         // Simple 4-node graph:
@@ -59,6 +59,8 @@ mod tests {
                 way_id: 1,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("A".into()),
                 geometry: vec![],
             },
@@ -70,6 +72,8 @@ mod tests {
                 way_id: 2,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("B".into()),
                 geometry: vec![],
             },
@@ -81,6 +85,8 @@ mod tests {
                 way_id: 3,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("C".into()),
                 geometry: vec![],
             },
@@ -92,6 +98,8 @@ mod tests {
                 way_id: 4,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: Some("D".into()),
                 geometry: vec![],
             },
@@ -162,6 +170,8 @@ mod tests {
                 way_id: 1,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -173,6 +183,8 @@ mod tests {
                 way_id: 2,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -184,6 +196,8 @@ mod tests {
                 way_id: 3,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
@@ -195,16 +209,20 @@ mod tests {
                 way_id: 4,
                 road_class: 5,
                 oneway: true,
+                runs_against_way: false,
+                open_to: TravelModes::ALL,
                 name: None,
                 geometry: vec![],
             },
         ];
         let mut g = Graph::build(nodes, edges);
-        g.restrictions.push(itinera_graph::TurnRestriction {
+        g.add_restriction(itinera_graph::TurnRestriction {
             via_node: NodeId(1),
             from_way: 1,
             to_way: 2,
             restriction_type: itinera_graph::turn::RestrictionType::No,
+            is_straight_on: false,
+            applies_to: TravelModes::ALL,
         });
         g
     }
@@ -228,11 +246,13 @@ mod tests {
     fn test_dijkstra_only_restriction_bans_other_turns() {
         let mut g = banned_left_graph();
         g.restrictions.clear();
-        g.restrictions.push(itinera_graph::TurnRestriction {
+        g.add_restriction(itinera_graph::TurnRestriction {
             via_node: NodeId(1),
             from_way: 1,
             to_way: 99,
             restriction_type: itinera_graph::turn::RestrictionType::Only,
+            is_straight_on: false,
+            applies_to: TravelModes::ALL,
         });
         let profile = SpeedProfile::car();
         let route = dijkstra(&g, NodeId(0), NodeId(2), &profile).unwrap();
