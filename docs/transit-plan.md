@@ -31,8 +31,8 @@ No other GeoLang repo reads GTFS.
   server runs. `run_with_permit` limits searches to one per core.
 - There is no memory limit in the code or the platform compose file.
 
-ViewTopia's `RoutingPanel` always asks `/api/route` for a car route, falls back
-to the public OSRM server, and draws nothing on the map. `TravelTimePanel` and
+ViewTopia's `RoutingPanel` asks `/api/route` for a car route and falls back to
+the public OSRM server. `TravelTimePanel` and
 the `analysis.travel_time` chat action call `/api/isochrone` per band. GeoLang's
 `compute_route` and `calculate_isochrones` call itinera first and public
 Valhalla or OpenStreetMap after it. `TravelMode` is driving, walking or
@@ -452,15 +452,17 @@ Phase 1:
 
 - `deploy/nginx-platform.conf` gets `location /api/transit/`. Without it the path
   reaches ptolemy.
-- `src/services/transit.ts` has `transitFeeds()` and `planTransit(from, to,
+- `src/lib/transit.ts` has `transitService()` and `planTransit(from, to,
   departure)`, with `apiHeaders` and the server's `{error}` text, as in
   `travelTime.ts`. Its `request` is exported from there.
-- `RoutingPanel` gets a Drive or Transit `SegmentedControl`, shown when
-  `transitFeeds()` returns a feed. Transit shows a date and time field, set to
+- `RoutingPanel` gets a Drive or Transit `SegmentedControl`, shown when itinera has
+  a feed. When the feeds are loading or did not load, Transit shows the reason. Transit shows a date and time field, set to
   the current time in the feed's zone.
 - Each journey is a row with its departure, arrival, duration and number of
-  changes. The chosen one shows its legs, for example "501 Queen to Neville Park,
-  08:35 to 08:58, 14 stops". The agency names are shown under the results.
+  changes. The chosen one shows its legs, for example "501 Queen from Queen St at
+  Bay St to Queen St at Beech Ave, 08:35 to 08:58, 14 stops". The agency names are shown under the results.
+- A journey that arrives over 60 minutes after the earliest one is left out, and the
+  panel shows how many were.
 - The chosen journey is one agent layer, a line per leg with `stroke` set to the
   route colour and grey for walks. Closing the panel removes it.
 - A transit request never falls back to OSRM, which would return a car route.
@@ -504,9 +506,9 @@ Phase 1:
 - [x] `--gtfs`, background loading, `GET /transit/feeds`, `GET /transit/plan` and
       the entrypoint.
 - [x] `docs/openapi.yaml`, README and CHANGELOG.
-- [ ] ViewTopia: nginx, `transit.ts`, `RoutingPanel`, `fetch-gtfs.sh`, compose files
+- [x] ViewTopia: nginx, `transit.ts`, `RoutingPanel`, `fetch-gtfs.sh`, compose files
       and `data/README.md`.
-- [ ] GeoLang: `plan_transit_trip`, the persona line, the `workflows.py` progress
+- [x] GeoLang: `plan_transit_trip`, the persona line, the `workflows.py` progress
       text, the `tool_sweep` sample and `docs/api_reference.md`.
 
 Phase 2:
@@ -616,17 +618,18 @@ Phase 1, real feeds, `scripts/prove-transit.sh`, run on the build machine:
 
 Phase 1, ViewTopia and GeoLang:
 
-- [ ] `tests/unit/transit.test.ts`: the request has the local time without an
+- [x] `tests/unit/transit.test.ts`: the request has the local time without an
       offset, `[lat, lon]` becomes `[lon, lat]`, and a 400 throws the server's text.
-- [ ] `tests/unit/routing-panel.test.tsx`: no Transit choice without a feed, both
+- [x] `tests/unit/routing-panel.test.tsx`: no Transit choice without a feed, both
       journeys are listed, choosing one draws its legs in the route colour, and a
       failed plan never calls `route`.
-- [ ] A new `tests/e2e/panels/routing.spec.js` plans a trip on the Monaco stack and reads
+- [x] A new `tests/e2e/panels/routing.spec.js` plans a trip on the Monaco stack and reads
       the ride line back from the map.
-- [ ] `tests/test_plan_transit_trip.py`: the legs are in the text, the GeoPackage has
+- [x] `tests/test_plan_transit_trip.py`: the legs are in the text, the GeoPackage has
       one row per leg, a missing departure uses the zone's current time, and a 400
-      is returned as text with no request to Valhalla. "How do I get from X to Y by
-      bus" in the natural-language evals calls this tool.
+      is returned as text with no request to Valhalla.
+- [ ] `test_a_trip_by_bus_uses_the_timetable` in the natural-language evals: "How do I
+      get from X to Y by bus" calls this tool.
 
 Phase 2:
 
