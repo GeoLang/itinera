@@ -12,10 +12,19 @@ All notable changes to this project will be documented in this file.
 - The directory given with `--gtfs` is checked every minute, and a changed zip replaces the loaded
   feeds without a restart. A zip that does not load is reported in `load_error`, and the old feeds
   stay in use.
-- A change between two platforms of one station takes at least the straight line at walking speed.
-  It took 120 s for platforms up to 276 m apart.
+- Walks between the platforms of a station, and between a platform and the street, follow
+  `pathways.txt` and the station's entrances where the feed has them. `stop_access` in `stops.txt`
+  is used too.
+- A change between two platforms of one station without `pathways.txt` takes at least the straight
+  line at walking speed. It took 120 s for platforms up to 276 m apart.
 - `itinera isochrone` prints only GeoJSON to stdout, and its summary to stderr. A failing command
   prints the error's message, such as the command that rebuilds an old graph file.
+
+### Security
+
+- The server refuses to start when `ITINERA_JWT_SECRET` is blank or under 32 bytes. Before, a
+  blank one refused every token. `docker-compose.yml` takes the secret from the environment and
+  falls back to a published development secret.
 
 ## [Unreleased] - 2026-12-21
 

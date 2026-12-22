@@ -9,7 +9,7 @@ use jsonwebtoken::{EncodingKey, Header, encode};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
-const JWT_SECRET: &str = "test-secret";
+const JWT_SECRET: &str = "test-secret-0123456789abcdef0123456789abcdef";
 const NEAREST_URI: &str = "/nearest?lat=0&lon=0";
 
 async fn status(app: Router, method: Method, uri: &str, bearer_token: Option<&str>) -> StatusCode {

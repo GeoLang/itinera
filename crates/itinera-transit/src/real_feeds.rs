@@ -316,10 +316,12 @@ fn compare_with_connection_scan(city: &str, expected: &FeedCounts) {
                 access: &[StopWalk {
                     stop: from,
                     walk_s: 0,
+                    door: 0,
                 }],
                 egress: &[StopWalk {
                     stop: to,
                     walk_s: 0,
+                    door: 0,
                 }],
                 departure_s,
                 latest_arrival_s: departure_s + SECONDS_PER_DAY,
@@ -365,13 +367,15 @@ fn compare_with_connection_scan(city: &str, expected: &FeedCounts) {
             ) else {
                 continue;
             };
-            let stops_near = |place: &Place| {
+            let direct_walk_s = direct_walk_s(&graph, &origin, &destination, DEFAULT_MAX_WALK_S);
+            let (access, egress) = (
                 network
                     .walks
-                    .stops_within(&graph, place, DEFAULT_MAX_WALK_S)
-            };
-            let direct_walk_s = direct_walk_s(&graph, &origin, &destination, DEFAULT_MAX_WALK_S);
-            let (access, egress) = (stops_near(&origin), stops_near(&destination));
+                    .walks_to_stops(&graph, &origin, DEFAULT_MAX_WALK_S),
+                network
+                    .walks
+                    .walks_from_stops(&graph, &destination, DEFAULT_MAX_WALK_S),
+            );
             let scan_from = |departure_s: i32| {
                 let ends = Ends {
                     access: &access,

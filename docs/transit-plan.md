@@ -81,13 +81,13 @@ Measured on spark1, an aarch64 machine, in a container with 4 cores, with
 |---------|----------|
 | Load of the feed, with the walks between stops | 2.8 s |
 | Peak memory with the road graph alone | 182 MB |
-| Peak memory with the feed, after 1,000 plans | 407 MB |
+| Peak memory with the feed, after 1,000 plans | 408 MB |
 | Peak memory of `itinera serve` with both | 590 MB |
-| Peak memory of `itinera serve` while the feed is replaced | 849 MB |
+| Peak memory of `itinera serve` while the feed is replaced | 850 MB |
 | First plan of a date, which builds its timetable | 26 ms |
-| 1,000 plans inside the city | median 3.0 ms, 95th percentile 5.4 ms |
-| 1,000 plans with a one-hour window | median 23 ms, 95th percentile 50 ms |
-| 1,000 plans with an arrival time | median 4.6 ms, 95th percentile 10.3 ms |
+| 1,000 plans inside the city | median 2.7 ms, 95th percentile 4.9 ms |
+| 1,000 plans with a one-hour window | median 21 ms, 95th percentile 49 ms |
+| 1,000 plans with an arrival time | median 4.2 ms, 95th percentile 9.8 ms |
 
 London has 4.5 million stop times on one day
 ([ULTRA, table 1](https://arxiv.org/pdf/1906.04832)), so 36 MB for that day.
@@ -206,11 +206,10 @@ time zone. That is midnight except on the days the clocks change.
 - Between stops: the same search from every stop, up to 600 s, run on all cores
   when a feed is loaded.
 - A change costs the walk plus 60 s, at one stop or between two.
-- Two platforms with the same `parent_station` are 120 s apart in phase 1, or the
-  straight line at 5 km/h when that is longer. In
-  Toronto's `pathways.txt` the walk between two platforms of one station has a
-  median of 56 s and a 90th percentile of 128 s. Phase 4 replaces the constant
-  with `pathways.txt` where a feed has it.
+- Two platforms with the same `parent_station` are as far apart as `pathways.txt`
+  says. Without pathways between them they are 120 s apart, or the straight line at
+  5 km/h when that is longer. In Toronto's `pathways.txt` the walk between two
+  platforms of one station has a median of 56 s and a 90th percentile of 128 s.
 - `transfers.txt` changes a walk between two stops: type 1 removes the 60 s,
   type 2 makes the change at least `min_transfer_time`, type 3 removes it. A station
   in the file means all of its platforms, and a row for two platforms has priority.
@@ -283,7 +282,8 @@ dependencies:
 | `src/feed.rs` | `read_feeds`, reading and checking |
 | `src/timetable.rs` | `Timetable`: feeds, stops, routes, trips, times, shapes, services, transfers |
 | `src/day_timetable.rs` | `DayTimetable`: lines, times, lines at each stop |
-| `src/stop_walks.rs` | `StopWalks`: snapped stops and the walks between them |
+| `src/station.rs` | walks inside stations, from `pathways.txt` |
+| `src/stop_walks.rs` | `StopWalks`: snapped stops and entrances, and the walks between stops |
 | `src/raptor.rs` | `Search::fastest_rides` |
 | `src/ride_line.rs` | the part of a shape between two stops |
 | `src/journey.rs` | `Journey` and its legs |
@@ -403,6 +403,8 @@ after the outer ring.
   from the departure it finds then removes needless waiting on the way.
 - The trips in the 24 hours before an arrival are in the `DayTimetable` of the date
   before it, so that one is used, and its mirrored copy is cached with it.
+- On the night clocks go back, Later departures in the panel skips the repeated hour,
+  because a local time without an offset is always read as the first one.
 
 ## Phase 3: isochrones
 
@@ -423,10 +425,16 @@ after the outer ring.
 - `pathways.txt` gives the walk between platforms, and from an entrance to a
   platform. A step-free trip leaves out stairs and escalators, modes 2 and 4. In
   Toronto 561 of 4,130 rows have no `traversal_time`. Those use `length` at walking
-  speed, and 0 s when that is empty too.
+  speed. In Toronto it is empty for all of them, so a walk with such a part takes at
+  least the straight line between its ends. Without that, 1,344 of 6,544 walks in
+  its stations are faster than walking speed, some of them 0 s.
+- A walk whose pathways lead only the other way takes the time of that way.
 - A platform with `stop_access` 0, or in a station with pathways, is reached from
-  the street through the station's entrances. `gtfs-structures` 0.52.1 has no
-  `stop_access`, so that field is added there or read separately.
+  the street through the station's entrances. With `stop_access` 0 and no pathways,
+  the walk from the entrance takes 120 s, or the straight line when that is longer.
+  With `stop_access` 1 a stop is reached straight from the street.
+- Generic nodes need no coordinates. Toronto has 2,244 without any and one with only
+  a latitude.
 - The OSM import adds `footway`, `path`, `pedestrian`, `corridor` and `steps` for
   pedestrians, and `cycleway` for bicycles too. Step-free walks leave out `steps`.
   `SpeedProfile::speeds_kmh` has 8 classes and grows, the graph file format changes,
@@ -525,7 +533,7 @@ Phase 2:
 
 - [x] `window_minutes`, the mirrored timetable and `arrival`.
 - [x] Feed replacement without a restart.
-- [ ] The panel controls and the tool's `arrival`.
+- [x] The panel controls and the tool's `arrival`.
 
 Phase 3:
 
@@ -535,7 +543,7 @@ Phase 3:
 Phase 4:
 
 - [ ] Footways and steps in the OSM import, the profiles and the graph format.
-- [ ] `pathways.txt`, entrances and `stop_access`.
+- [x] `pathways.txt`, entrances and `stop_access`, without the step-free part.
 - [ ] `wheelchair` in the API, the panel and the tool.
 
 Phase 5:
@@ -625,17 +633,16 @@ Phase 1, real feeds, `scripts/prove-transit.sh`, run on the build machine:
 - [x] 50 Toronto address pairs are planned here and in
       [OpenTripPlanner](https://www.opentripplanner.org/) 2.10.0 on the same feed and
       extract, with the same walking speed, change time and longest walks. Both answer
-      all 50. The median difference is 4 s, and 38 arrivals are within 300 s. The other 12:
+      all 50. The median difference is -7 s, and 39 arrivals are within 300 s. The other 11:
 
 | Pairs | itinera arrives | Cause |
 |-------|-----------------|-------|
-| 17, 23, 38 | 323 to 457 s earlier | The walk between a platform and a stop on the street goes straight to the closest road. Through the station it is longer: 530 s for 55 s at Warden, 249 s for 103 s at Coxwell, 221 s for 93 s at Sheppard West. Phase 4 |
-| 21, 44 | 427 and 700 s earlier | The same between an address and a platform. Through the station it is over 15 minutes. Phase 4 |
-| 22, 49 | 415 and 504 s earlier | The fixed 120 s between platforms. `pathways.txt` gives 227 s at Kennedy and 287 s at Sheppard-Yonge. Phase 4 |
-| 20, 45 | 469 and 1,353 s earlier | OpenTripPlanner adds time at crossings, 68 s for 45 m and 197 s for 217 m, and misses the bus by 7 and 24 s. At 5 km/h the bus is caught |
-| 32 | 607 s later | The fixed 120 s between platforms. `pathways.txt` gives 59 s at St Clair. Phase 4 |
+| 8, 17 | 573 and 350 s earlier | Warden has an entrance and no pathways in the feed. From its subway platform to Temporary Bus Bay 1 is 55 s here, straight to the closest road, and 530 s in OpenTripPlanner |
+| 21, 22 | 427 and 415 s earlier | Eglinton and Kennedy have no pathways either. A change of platform is 148 s and 120 s here, and 386 s and 227 s in OpenTripPlanner |
+| 44 | 644 s earlier | The pathways of Dundas West lead out of its subway platforms and not into them. They are used in both directions here, and OpenTripPlanner does not board there from the street |
+| 20, 25, 38, 45 | 323 to 1,353 s earlier | OpenTripPlanner needs more time on the street and misses a bus or streetcar: 68 s for 45 m, 296 s for 343 m, 221 s for 273 m and 197 s for 217 m. At 5 km/h it is caught |
 | 37 | 406 s later | Route 9 becomes route 8 at Warden, an in-seat transfer, which is left out |
-| 40 | 499 s later | The last walk is 389 m on a footpath. By road it is 1,626 m, longer than `max_walk_s`. Phase 4 |
+| 40 | 499 s later | The last walk is 389 m on a footpath. By road it is 1,626 m, longer than `max_walk_s`. Footways are open in phase 4 |
 
       Every ride in the 50 trips is in the feed.
 
@@ -682,6 +689,11 @@ Phase 4:
 - [ ] `wheelchair=true` skips the 08:00 trip when only the 08:10 one is accessible,
       and gives nothing when the feed has no accessibility values.
 - [ ] A platform with an empty value takes its station's value.
+- [x] A platform with pathways is reached through its entrance, with the time of each
+      direction, and one with `stop_access` 1 is not. A row with an unknown `stop_id` or
+      `pathway_mode` fails the load with its line.
+- [x] 100 m without a time are 72 s, and a walk with a part without a time or a length
+      takes at least the straight line.
 - [ ] A station with stairs of 30 s and an elevator of 90 s gives 30 s, and 90 s with
       `wheelchair=true`.
 - [ ] A footway of 100 m between two roads is used by pedestrians and not by cars,

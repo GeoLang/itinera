@@ -1,18 +1,20 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 
 use itinera_core::{Route, TravelTimeTargets, astar};
 use itinera_graph::{Coord, Graph, RoadPoint, SpeedProfile};
 
 use crate::error::FeedError;
-use crate::timetable::{Stop, Timetable, TransferRule};
+use crate::timetable::{
+    Entrance, StationWalk, StopBehindDoor, StreetAccess, Timetable, TransferRule,
+};
 
 const LONGEST_CHANGE_WALK_S: u32 = 600;
 const CHANGE_S: u32 = 60;
 // toronto's pathways.txt has a 90th percentile of 128 s between two platforms of one station
 const SHORTEST_STATION_WALK_S: u32 = 120;
 
-fn walking_s(metres: f64) -> f64 {
+pub(crate) fn walking_s(metres: f64) -> f64 {
     const WALKING_KMH: f64 = 5.0;
     metres * 3.6 / WALKING_KMH
 }
@@ -53,10 +55,16 @@ impl Place {
     }
 }
 
+pub(crate) fn station_walk_without_pathways_s(from: Coord, to: Coord) -> u32 {
+    let straight_line_s = walking_s(from.distance_to(to)).round() as u32;
+    SHORTEST_STATION_WALK_S.max(straight_line_s)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct StopWalk {
     pub stop: u32,
     pub walk_s: u32,
+    pub door: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -64,6 +72,13 @@ pub(crate) struct Change {
     pub to: u32,
     pub walk_s: u32,
     pub ready_after_s: u32,
+    pub way: ChangeWay,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ChangeWay {
+    InsideTheStation,
+    AlongTheStreet { from_door: u32, to_door: u32 },
 }
 
 pub(crate) struct Changes {
@@ -101,28 +116,49 @@ impl Changes {
     }
 }
 
+struct Door {
+    place: Place,
+    stops: Vec<StopBehindDoor>,
+}
+
 pub(crate) struct StopWalks {
     pub changes: Changes,
-    places: Vec<Place>,
-    stops: Vec<u32>,
-    place_of_stop: Vec<Option<usize>>,
+    doors: Vec<Door>,
     targets: TravelTimeTargets,
 }
 
 impl StopWalks {
     pub fn build(timetable: &mut Timetable, graph: &Graph) -> Result<Self, FeedError> {
-        let mut places = Vec::new();
-        let mut stops = Vec::new();
-        let mut place_of_stop = Vec::with_capacity(timetable.stops.len());
-        for (stop_index, stop) in (0..).zip(&timetable.stops) {
-            let Ok(place) = Place::snap(graph, "stop", stop.coord) else {
+        let doors_at_stops = (0..)
+            .zip(&timetable.stops)
+            .filter(|(_, stop)| stop.street_access != StreetAccess::ThroughEntrances)
+            .map(|(stop_index, stop)| Entrance {
+                coord: stop.coord,
+                stops: vec![StopBehindDoor {
+                    stop: stop_index,
+                    from_street_s: 0,
+                    to_street_s: 0,
+                }],
+            });
+        let entrances = std::mem::take(&mut timetable.entrances);
+        let doors: Vec<Door> = doors_at_stops
+            .chain(entrances)
+            .filter_map(|entrance| {
+                Some(Door {
+                    place: Place::snap(graph, "stop", entrance.coord).ok()?,
+                    stops: entrance.stops,
+                })
+            })
+            .collect();
+
+        let mut has_door = vec![false; timetable.stops.len()];
+        for behind in doors.iter().flat_map(|door| &door.stops) {
+            has_door[behind.stop as usize] = true;
+        }
+        for (stop, has_door) in timetable.stops.iter().zip(has_door) {
+            if !has_door {
                 timetable.feeds[stop.feed].stops_outside_road_network += 1;
-                place_of_stop.push(None);
-                continue;
-            };
-            place_of_stop.push(Some(places.len()));
-            places.push(place);
-            stops.push(stop_index);
+            }
         }
         for feed in &timetable.feeds {
             if feed.stops_outside_road_network == feed.stops {
@@ -132,15 +168,13 @@ impl StopWalks {
             }
         }
 
-        let road_points = places
+        let road_points = doors
             .iter()
-            .map(|place| place.road_point.clone())
+            .map(|door| door.place.road_point.clone())
             .collect();
         let mut walks = Self {
             targets: TravelTimeTargets::new(graph, road_points, &SpeedProfile::pedestrian()),
-            places,
-            stops,
-            place_of_stop,
+            doors,
             changes: Changes::new(Vec::new()),
         };
         walks.changes = Changes::new(walks.changes_from_every_stop(timetable, graph));
@@ -164,36 +198,69 @@ impl StopWalks {
                 .or_default()
                 .push((transfer.to, transfer.rule));
         }
+        let mut station_walks_from: HashMap<u32, Vec<&StationWalk>> = HashMap::new();
+        for walk in &timetable.station_walks {
+            station_walks_from.entry(walk.from).or_default().push(walk);
+        }
+        let mut doors_of_stop: Vec<Vec<(u32, u32)>> = vec![Vec::new(); timetable.stops.len()];
+        for (door_index, door) in (0..).zip(&self.doors) {
+            for behind in &door.stops {
+                doors_of_stop[behind.stop as usize].push((door_index, behind.to_street_s));
+            }
+        }
+        let street_walks = on_all_cores(self.doors.len(), |door| {
+            self.doors_within(graph, &self.doors[door].place, LONGEST_CHANGE_WALK_S)
+        });
 
-        let changes_from = |stop: usize| {
+        let changes_from = |stop_index: usize| {
             let mut changes: BTreeMap<u32, Change> = BTreeMap::new();
-            let mut add = |to: u32, walk_s: u32| {
-                let change = Change {
-                    to,
-                    walk_s,
-                    ready_after_s: walk_s + CHANGE_S,
-                };
-                changes.insert(to, change);
+            let change = |to: u32, walk_s: u32, way: ChangeWay| Change {
+                to,
+                walk_s,
+                ready_after_s: walk_s + CHANGE_S,
+                way,
             };
-            if let Some(place) = self.place_of_stop[stop] {
-                let limit_s = LONGEST_CHANGE_WALK_S;
-                for walk in self.stops_within(graph, &self.places[place], limit_s) {
-                    add(walk.stop, walk.walk_s);
+            for &(from_door, to_street_s) in &doors_of_stop[stop_index] {
+                for &(to_door, street_s) in &street_walks[from_door as usize] {
+                    for behind in &self.doors[to_door as usize].stops {
+                        let walk_s = to_street_s + street_s + behind.from_street_s;
+                        if walk_s <= LONGEST_CHANGE_WALK_S {
+                            let way = ChangeWay::AlongTheStreet { from_door, to_door };
+                            keep_shorter(&mut changes, change(behind.stop, walk_s, way));
+                        }
+                    }
                 }
             }
-            let Stop { station, coord, .. } = &timetable.stops[stop];
-            for &sibling in station
+
+            let stop = &timetable.stops[stop_index];
+            let from = stop_index as u32;
+            let station_walks = station_walks_from.get(&from).into_iter().flatten();
+            let has_pathway_to: HashSet<u32> = station_walks.clone().map(|walk| walk.to).collect();
+            for &sibling in stop
+                .station
                 .and_then(|station| stops_in_station.get(&station))
                 .into_iter()
                 .flatten()
             {
-                let straight_line_m = coord.distance_to(timetable.stops[sibling as usize].coord);
-                let straight_line_s = walking_s(straight_line_m).round() as u32;
-                add(sibling, SHORTEST_STATION_WALK_S.max(straight_line_s));
+                let other = &timetable.stops[sibling as usize];
+                let is_reached_by_street = matches!(
+                    (stop.street_access, other.street_access),
+                    (StreetAccess::AtTheStop, StreetAccess::ThroughEntrances)
+                        | (StreetAccess::ThroughEntrances, StreetAccess::AtTheStop)
+                );
+                if !is_reached_by_street && !has_pathway_to.contains(&sibling) {
+                    let walk_s = station_walk_without_pathways_s(stop.coord, other.coord);
+                    let inside = change(sibling, walk_s, ChangeWay::InsideTheStation);
+                    changes.insert(sibling, inside);
+                }
             }
-            let stop = stop as u32;
-            add(stop, 0);
-            for &(to, rule) in transfers_from.get(&stop).into_iter().flatten() {
+            for walk in station_walks {
+                let inside = change(walk.to, walk.walk_s, ChangeWay::InsideTheStation);
+                keep_shorter(&mut changes, inside);
+            }
+            changes.insert(from, change(from, 0, ChangeWay::InsideTheStation));
+
+            for &(to, rule) in transfers_from.get(&from).into_iter().flatten() {
                 let Some(change) = changes.get_mut(&to) else {
                     continue;
                 };
@@ -206,49 +273,93 @@ impl StopWalks {
                     }
                 };
             }
-            changes.into_values().collect::<Vec<_>>()
+            changes.into_values().collect()
         };
-
-        let core_count = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        let mut changes = vec![Vec::new(); timetable.stops.len()];
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..core_count)
-                .map(|worker| {
-                    let changes_from = &changes_from;
-                    scope.spawn(move || {
-                        (worker..timetable.stops.len())
-                            .step_by(core_count)
-                            .map(|stop| (stop, changes_from(stop)))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            for worker in workers {
-                for (stop, found) in worker.join().expect("the walking search does not panic") {
-                    changes[stop] = found;
-                }
-            }
-        });
-        changes
+        on_all_cores(timetable.stops.len(), changes_from)
     }
 
-    pub fn stops_within(&self, graph: &Graph, start: &Place, limit_s: u32) -> Vec<StopWalk> {
+    fn doors_within(&self, graph: &Graph, start: &Place, limit_s: u32) -> Vec<(u32, u32)> {
         let start_s = start.seconds_to_road();
         self.targets
             .seconds_within(graph, &start.road_point, f64::from(limit_s) - start_s)
             .into_iter()
-            .map(|(place, road_s)| StopWalk {
-                stop: self.stops[place],
-                walk_s: (start_s + road_s + self.places[place].seconds_to_road()).round() as u32,
+            .map(|(door, road_s)| {
+                let door_s = self.doors[door].place.seconds_to_road();
+                (door as u32, (start_s + road_s + door_s).round() as u32)
             })
-            .filter(|walk| walk.walk_s <= limit_s)
+            .filter(|&(_, walk_s)| walk_s <= limit_s)
             .collect()
     }
 
-    pub fn place(&self, stop: usize) -> &Place {
-        let place = self.place_of_stop[stop].expect("walks only reach stops on the road network");
-        &self.places[place]
+    pub fn walks_to_stops(&self, graph: &Graph, start: &Place, limit_s: u32) -> Vec<StopWalk> {
+        self.shortest_stop_walks(graph, start, limit_s, |behind| behind.from_street_s)
     }
+
+    pub fn walks_from_stops(&self, graph: &Graph, end: &Place, limit_s: u32) -> Vec<StopWalk> {
+        self.shortest_stop_walks(graph, end, limit_s, |behind| behind.to_street_s)
+    }
+
+    fn shortest_stop_walks(
+        &self,
+        graph: &Graph,
+        place: &Place,
+        limit_s: u32,
+        station_s: impl Fn(&StopBehindDoor) -> u32,
+    ) -> Vec<StopWalk> {
+        let mut walks: BTreeMap<u32, StopWalk> = BTreeMap::new();
+        for (door, street_s) in self.doors_within(graph, place, limit_s) {
+            for behind in &self.doors[door as usize].stops {
+                let walk = StopWalk {
+                    stop: behind.stop,
+                    walk_s: street_s + station_s(behind),
+                    door,
+                };
+                let is_shorter = walks
+                    .get(&walk.stop)
+                    .is_none_or(|other| walk.walk_s < other.walk_s);
+                if walk.walk_s <= limit_s && is_shorter {
+                    walks.insert(walk.stop, walk);
+                }
+            }
+        }
+        walks.into_values().collect()
+    }
+
+    pub fn door(&self, door: u32) -> &Place {
+        &self.doors[door as usize].place
+    }
+}
+
+fn keep_shorter(changes: &mut BTreeMap<u32, Change>, change: Change) {
+    let is_shorter = changes
+        .get(&change.to)
+        .is_none_or(|other| change.walk_s < other.walk_s);
+    if is_shorter {
+        changes.insert(change.to, change);
+    }
+}
+
+fn on_all_cores<Found: Send>(count: usize, find: impl Fn(usize) -> Found + Sync) -> Vec<Found> {
+    let core_count = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    let mut found: Vec<(usize, Found)> = Vec::with_capacity(count);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..core_count)
+            .map(|worker| {
+                let find = &find;
+                scope.spawn(move || {
+                    (worker..count)
+                        .step_by(core_count)
+                        .map(|index| (index, find(index)))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for worker in workers {
+            found.extend(worker.join().expect("the walking search does not panic"));
+        }
+    });
+    found.sort_by_key(|&(index, _)| index);
+    found.into_iter().map(|(_, found)| found).collect()
 }
 
 pub(crate) fn direct_walk_s(

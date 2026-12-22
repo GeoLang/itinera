@@ -18,6 +18,8 @@ pub(crate) struct Timetable {
     pub shapes: Vec<Shape>,
     pub services: Vec<Service>,
     pub transfers: Vec<Transfer>,
+    pub station_walks: Vec<StationWalk>,
+    pub entrances: Vec<Entrance>,
     pub station_count: usize,
     pub latest_time_s: i32,
 }
@@ -44,6 +46,32 @@ pub(crate) struct Stop {
     pub name: Option<String>,
     pub coord: Coord,
     pub station: Option<u32>,
+    pub street_access: StreetAccess,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreetAccess {
+    NotInTheFeed,
+    AtTheStop,
+    ThroughEntrances,
+}
+
+pub(crate) struct Entrance {
+    pub coord: Coord,
+    pub stops: Vec<StopBehindDoor>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StopBehindDoor {
+    pub stop: u32,
+    pub from_street_s: u32,
+    pub to_street_s: u32,
+}
+
+pub(crate) struct StationWalk {
+    pub from: u32,
+    pub to: u32,
+    pub walk_s: u32,
 }
 
 #[derive(Debug)]

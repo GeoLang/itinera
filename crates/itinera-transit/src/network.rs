@@ -134,10 +134,12 @@ impl TransitNetwork {
         // times skipped when clocks go forward move into the next hour, which is still this date
         let time_s = seconds_between(day.start, timestamp(&self.timetable.time_zone, local_time));
 
-        let access = self.walks.stops_within(graph, &origin, request.max_walk_s);
+        let access = self
+            .walks
+            .walks_to_stops(graph, &origin, request.max_walk_s);
         let egress = self
             .walks
-            .stops_within(graph, &destination, request.max_walk_s);
+            .walks_from_stops(graph, &destination, request.max_walk_s);
         let search = Search {
             patterns: &self.timetable.patterns,
             day,

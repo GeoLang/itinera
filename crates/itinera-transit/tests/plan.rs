@@ -936,3 +936,142 @@ t,08:00:00,08:00:00,A,1,0,0\nt,08:10:00,08:10:00,B,2,1,0\nt,08:20:00,08:20:00,C,
     let journeys = plan_arrival(&network, 0.0, 15_000.0, "2026-12-22T08:33").unwrap();
     assert_eq!(summary(&journeys), ["08:00:00 to 08:33:00, 2 rides"]);
 }
+
+const PATHWAY_COLUMNS: &str =
+    "pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional,length,traversal_time";
+
+// B and C are platforms of station S, X is its entrance and N a node between them
+fn feed_with_a_station(stop_access_of_b: &str, entrance_m: f64, pathways: &str) -> FeedText {
+    let mut feed = feed_without_trips();
+    feed.set(
+        "stops.txt",
+        &format!(
+            "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,stop_access
+A,A,0,0,,,
+B,B,0,{:.12},0,S,{stop_access_of_b}
+C,C,0,{:.12},0,S,
+E,E,0,{:.12},0,,
+S,Station,0,{:.12},1,,
+X,Entrance,0,{:.12},2,S,
+N,Node,-2E-06,,3,S,
+M,,,,3,S,
+B1,Front of B,,,4,B,",
+            at(5_000.0, 0.0).lon,
+            at(5_250.0, 0.0).lon,
+            at(15_000.0, 0.0).lon,
+            at(5_000.0, 0.0).lon,
+            at(entrance_m, 0.0).lon
+        ),
+    );
+    if !pathways.is_empty() {
+        feed.set("pathways.txt", &format!("{PATHWAY_COLUMNS}\n{pathways}"));
+    }
+    feed.add_trip("1", &[("A", "08:00:00"), ("B", "08:10:00")]);
+    for (departure, arrival) in [
+        ("08:12:00", "08:22:00"),
+        ("08:13:00", "08:23:00"),
+        ("08:14:00", "08:24:00"),
+    ] {
+        feed.add_trip("2", &[("C", departure), ("E", arrival)]);
+    }
+    feed
+}
+
+#[test]
+fn a_change_between_platforms_takes_the_time_of_their_pathways() {
+    let arrival = |pathways: &str| {
+        let network = load(&[&feed_with_a_station("", 5_500.0, pathways)]).unwrap();
+        let journeys = plan(&network, 0.0, 15_000.0, "2026-12-22T07:55");
+        let Leg::Walk(walk) = &journeys[0].legs[1] else {
+            panic!("{:?}", journeys[0].legs);
+        };
+        assert_eq!(walk.from.name.as_deref(), Some("B"));
+        (
+            summary(&journeys)[0].clone(),
+            walk.arrival.strftime("%H:%M:%S").to_string(),
+        )
+    };
+    let is_fast = |(journey, walk_end): (String, String)| {
+        assert_eq!(journey, "08:00:00 to 08:23:00, 2 rides");
+        walk_end
+    };
+
+    // 100 m without a time are 72 s, and the stairs are shorter than the elevator
+    let through_a_node = "1,B,N,2,1,,30\n2,B,N,5,1,,90\n3,N,C,1,1,100,";
+    assert_eq!(is_fast(arrival(through_a_node)), "08:11:42");
+    let from_a_boarding_area = "1,B1,C,1,1,,102";
+    assert_eq!(is_fast(arrival(from_a_boarding_area)), "08:11:42");
+    let only_the_other_way = "1,C,B,4,0,,102";
+    assert_eq!(is_fast(arrival(only_the_other_way)), "08:11:42");
+    // 250 m in a straight line
+    let without = (
+        "08:00:00 to 08:24:00, 2 rides".to_string(),
+        "08:13:00".to_string(),
+    );
+    assert_eq!(arrival(""), without);
+    assert_eq!(arrival("1,B,X,1,1,,10"), without);
+    let without_a_time = "1,B,N,1,1,,\n2,N,C,1,1,,10";
+    assert_eq!(arrival(without_a_time), without);
+}
+
+#[test]
+fn a_platform_with_pathways_is_reached_through_the_entrance() {
+    let one_way_escalators = "1,X,B,4,0,,60\n2,B,X,4,0,,90";
+    let network = load(&[&feed_with_a_station("", 5_500.0, one_way_escalators)]).unwrap();
+
+    let journeys = plan(&network, 0.0, 5_000.0, "2026-12-22T07:55");
+    // 90 s to the entrance and 360 s for 500 m of road
+    assert_eq!(summary(&journeys), ["08:00:00 to 08:17:30, 1 rides"]);
+    let Leg::Walk(walk) = &journeys[0].legs[1] else {
+        panic!("{:?}", journeys[0].legs);
+    };
+    assert_eq!(walk.from.name.as_deref(), Some("B"));
+    assert!((walk.distance_m - 1_000.0).abs() < 0.1);
+    assert!(
+        walk.geometry
+            .iter()
+            .any(|coord| coord.distance_to(at(5_500.0, 0.0)) < 0.1)
+    );
+
+    let mut feed = feed_with_a_station("", 5_500.0, one_way_escalators);
+    feed.add_trip("3", &[("B", "09:00:00"), ("E", "09:20:00")]);
+    let network = load(&[&feed]).unwrap();
+    let journeys = plan(&network, 5_000.0, 15_000.0, "2026-12-22T08:30");
+    assert_eq!(summary(&journeys), ["08:53:00 to 09:20:00, 1 rides"]);
+    let journeys = plan_arrival(&network, 5_000.0, 15_000.0, "2026-12-22T09:20").unwrap();
+    assert_eq!(summary(&journeys), ["08:53:00 to 09:20:00, 1 rides"]);
+}
+
+#[test]
+fn stop_access_decides_between_the_street_and_the_entrance() {
+    let arrival = |stop_access: &str, pathways: &str| {
+        let feed = feed_with_a_station(stop_access, 5_100.0, pathways);
+        let journeys = plan(&load(&[&feed]).unwrap(), 0.0, 5_000.0, "2026-12-22T07:55");
+        journeys[0].arrival.strftime("%H:%M:%S").to_string()
+    };
+
+    let pathways = "1,X,B,1,1,,60";
+    assert_eq!(arrival("", ""), "08:10:00");
+    assert_eq!(arrival("1", pathways), "08:10:00");
+    // 72 s for 100 m of road
+    assert_eq!(arrival("", pathways), "08:12:12");
+    // 120 s to an entrance without a pathway
+    assert_eq!(arrival("0", ""), "08:13:12");
+}
+
+#[test]
+fn a_broken_pathway_is_named_with_its_line_and_value() {
+    for (row, value) in [
+        ("1,B,nowhere,1,1,,60", "unknown to_stop_id 'nowhere'"),
+        ("1,S,B,1,1,,60", "unknown from_stop_id 'S'"),
+        ("1,X,B,8,1,,60", "invalid pathway_mode '8'"),
+        ("1,X,B,1,2,,60", "invalid is_bidirectional '2'"),
+        ("1,X,B,1,1,,-5", "invalid traversal_time '-5'"),
+    ] {
+        let feed = feed_with_a_station("", 5_500.0, row);
+        assert_eq!(
+            load_error(&[&feed]),
+            format!("feed-0.zip: pathways.txt line 2, {value}")
+        );
+    }
+}

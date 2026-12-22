@@ -7,7 +7,7 @@ services:
       - ./data:/data
     environment:
       - RUST_LOG=info,itinera=debug
-      - ITINERA_JWT_SECRET=change-me-in-production
+      - ITINERA_JWT_SECRET=${ITINERA_JWT_SECRET:-local-dev-secret-not-for-production}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:3000/health"]

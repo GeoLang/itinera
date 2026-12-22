@@ -6,7 +6,7 @@ use jiff::{ToSpan, ZonedDateTime};
 
 use crate::raptor::{FastestRides, Ride, Search};
 use crate::ride_line::ride_line;
-use crate::stop_walks::{Place, StopWalk, StopWalks};
+use crate::stop_walks::{ChangeWay, Place, StopWalk, StopWalks};
 use crate::timetable::{PatternStop, Route, StopTime, Timetable};
 
 #[derive(Debug)]
@@ -106,7 +106,12 @@ pub(crate) struct JourneyBuilder<'request> {
 impl JourneyBuilder<'_> {
     pub fn walk_all_the_way(&self, departure_s: i32, walk_s: u32) -> Journey {
         let arrival_s = departure_s + walk_s.cast_signed();
-        let walk = self.walk_leg(departure_s, arrival_s, self.origin, self.destination);
+        let walk = self.walk_leg(
+            departure_s,
+            arrival_s,
+            WalkEnd::unnamed(self.origin),
+            WalkEnd::unnamed(self.destination),
+        );
         Journey {
             departure: self.time(departure_s),
             arrival: self.time(arrival_s),
@@ -173,7 +178,9 @@ impl JourneyBuilder<'_> {
         (0..ride.alight)
             .filter(|&board| stops[board].allows_boarding())
             .filter_map(move |board| {
-                let walk_s = walk_s(self.access, stops[board].stop)?;
+                let walk_s = walk_at(self.access, stops[board].stop)?
+                    .walk_s
+                    .cast_signed();
                 let leave_s = self.stop_time(ride, board).departure_s - walk_s;
                 (leave_s >= departure_s).then_some(FirstBoarding { board, leave_s })
             })
@@ -191,21 +198,25 @@ impl JourneyBuilder<'_> {
     fn journey_with(&self, rides: &[Ride]) -> Journey {
         let stop_at = |ride: Ride, position: usize| self.pattern_stops(ride)[position].stop;
         let (first, last) = (rides[0], rides[rides.len() - 1]);
-        let first_stop = stop_at(first, first.board);
-        let last_stop = stop_at(last, last.alight);
+        let first_walk = walk_at(self.access, stop_at(first, first.board))
+            .expect("the first stop is in walking distance");
+        let last_walk = walk_at(self.egress, stop_at(last, last.alight))
+            .expect("the last stop is in walking distance");
         let boarding_s = self.stop_time(first, first.board).departure_s;
         let alighting_s = self.stop_time(last, last.alight).arrival_s;
-        let departure_s = boarding_s
-            - walk_s(self.access, first_stop).expect("the first stop is in walking distance");
-        let arrival_s = alighting_s
-            + walk_s(self.egress, last_stop).expect("the last stop is in walking distance");
+        let departure_s = boarding_s - first_walk.walk_s.cast_signed();
+        let arrival_s = alighting_s + last_walk.walk_s.cast_signed();
 
-        let place = |stop: u32| self.walks.place(stop as usize);
         let mut legs = Vec::new();
         if boarding_s > departure_s {
-            let mut walk = self.walk_leg(departure_s, boarding_s, self.origin, place(first_stop));
-            walk.to = self.named_place(first_stop);
-            legs.push(Leg::Walk(walk));
+            let first_stop = self.stop_behind(first_walk.stop, first_walk.door);
+            let origin = WalkEnd::unnamed(self.origin);
+            legs.push(Leg::Walk(self.walk_leg(
+                departure_s,
+                boarding_s,
+                origin,
+                first_stop,
+            )));
         }
         for (index, &ride) in rides.iter().enumerate() {
             legs.push(Leg::Ride(self.ride_leg(ride)));
@@ -216,10 +227,14 @@ impl JourneyBuilder<'_> {
             }
         }
         if arrival_s > alighting_s {
-            let mut walk =
-                self.walk_leg(alighting_s, arrival_s, place(last_stop), self.destination);
-            walk.from = self.named_place(last_stop);
-            legs.push(Leg::Walk(walk));
+            let last_stop = self.stop_behind(last_walk.stop, last_walk.door);
+            let destination = WalkEnd::unnamed(self.destination);
+            legs.push(Leg::Walk(self.walk_leg(
+                alighting_s,
+                arrival_s,
+                last_stop,
+                destination,
+            )));
         }
         Journey {
             departure: self.time(departure_s),
@@ -228,53 +243,60 @@ impl JourneyBuilder<'_> {
         }
     }
 
+    fn stop_behind(&self, stop: u32, door: u32) -> WalkEnd<'_> {
+        WalkEnd {
+            door: self.walks.door(door),
+            place: self.named_place(stop),
+        }
+    }
+
     fn change_leg(&self, start_s: i32, from: u32, to: u32) -> Option<WalkLeg> {
-        let walks = self.walks;
-        let change = walks
+        let change = self
+            .walks
             .changes
             .leaving(from as usize)
             .iter()
             .find(|change| change.to == to)
             .expect("the change is one of the changes from this stop");
-        if change.walk_s == 0 {
-            return None;
-        }
         let end_s = start_s + change.walk_s.cast_signed();
-        let (from_end, to_end) = (self.named_place(from), self.named_place(to));
-        let station = |stop: u32| self.timetable.stops[stop as usize].station;
-        if station(from).is_some() && station(from) == station(to) {
-            return Some(WalkLeg {
-                departure: self.time(start_s),
-                arrival: self.time(end_s),
-                distance_m: from_end.coord.distance_to(to_end.coord),
-                geometry: vec![from_end.coord, to_end.coord],
-                from: from_end,
-                to: to_end,
-                steps: Vec::new(),
-            });
+        match change.way {
+            _ if from == to => None,
+            ChangeWay::AlongTheStreet { .. } if change.walk_s == 0 => None,
+            ChangeWay::AlongTheStreet { from_door, to_door } => Some(self.walk_leg(
+                start_s,
+                end_s,
+                self.stop_behind(from, from_door),
+                self.stop_behind(to, to_door),
+            )),
+            ChangeWay::InsideTheStation => {
+                let (from, to) = (self.named_place(from), self.named_place(to));
+                Some(WalkLeg {
+                    departure: self.time(start_s),
+                    arrival: self.time(end_s),
+                    distance_m: from.coord.distance_to(to.coord),
+                    geometry: vec![from.coord, to.coord],
+                    from,
+                    to,
+                    steps: Vec::new(),
+                })
+            }
         }
-        let (start, end) = (walks.place(from as usize), walks.place(to as usize));
-        Some(WalkLeg {
-            from: from_end,
-            to: to_end,
-            ..self.walk_leg(start_s, end_s, start, end)
-        })
     }
 
-    fn walk_leg(&self, start_s: i32, end_s: i32, start: &Place, end: &Place) -> WalkLeg {
-        let path = start.path_to(self.graph, end);
-        let unnamed = |place: &Place| NamedPlace {
-            name: None,
-            coord: place.coord,
-        };
+    fn walk_leg(&self, start_s: i32, end_s: i32, start: WalkEnd, end: WalkEnd) -> WalkLeg {
+        let path = start.door.path_to(self.graph, end.door);
+        let mut geometry = vec![start.place.coord];
+        geometry.extend(path.geometry);
+        geometry.push(end.place.coord);
+        geometry.dedup();
         WalkLeg {
             departure: self.time(start_s),
             arrival: self.time(end_s),
-            from: unnamed(start),
-            to: unnamed(end),
-            distance_m: path.distance_m,
-            geometry: path.geometry,
+            distance_m: start.metres_to_door() + path.distance_m + end.metres_to_door(),
+            geometry,
             steps: path.steps,
+            from: start.place,
+            to: end.place,
         }
     }
 
@@ -329,9 +351,25 @@ struct FirstBoarding {
     leave_s: i32,
 }
 
-fn walk_s(walks: &[StopWalk], stop: u32) -> Option<i32> {
-    walks
-        .iter()
-        .find(|walk| walk.stop == stop)
-        .map(|walk| walk.walk_s.cast_signed())
+fn walk_at(walks: &[StopWalk], stop: u32) -> Option<&StopWalk> {
+    walks.iter().find(|walk| walk.stop == stop)
+}
+
+struct WalkEnd<'network> {
+    door: &'network Place,
+    place: NamedPlace,
+}
+
+impl<'network> WalkEnd<'network> {
+    fn unnamed(door: &'network Place) -> Self {
+        let place = NamedPlace {
+            name: None,
+            coord: door.coord,
+        };
+        Self { door, place }
+    }
+
+    fn metres_to_door(&self) -> f64 {
+        self.place.coord.distance_to(self.door.coord)
+    }
 }

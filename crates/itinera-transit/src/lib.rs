@@ -8,6 +8,7 @@ mod raptor;
 #[cfg(test)]
 mod real_feeds;
 mod ride_line;
+mod station;
 mod stop_walks;
 mod timetable;
 

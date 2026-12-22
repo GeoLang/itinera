@@ -1501,7 +1501,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 [[package]]
 name = "platform-auth"
 version = "0.1.0"
-source = "git+https://github.com/GeoLang/platform-crates.git?branch=master#2a448359e0eed0e12142d79e4e6a73a47bb3bdf2"
+source = "git+https://github.com/GeoLang/platform-crates.git?branch=master#be94a6aec7201c336c17acc39d6b529642d39b14"
 dependencies = [
  "aws-lc-rs",
  "axum",

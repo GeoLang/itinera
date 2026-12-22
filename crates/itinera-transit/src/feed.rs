@@ -10,9 +10,10 @@ use jiff::tz::TimeZone;
 
 use crate::error::FeedError;
 use crate::feed_table::{Column, FeedArchive, Row};
+use crate::station::read_station_walks;
 use crate::timetable::{
-    Calendar, Feed, PatternStop, Route, Service, Shape, Stop, StopPattern, StopTime, Timetable,
-    Transfer, TransferRule, Trip,
+    Calendar, Feed, PatternStop, Route, Service, Shape, Stop, StopPattern, StopTime, StreetAccess,
+    Timetable, Transfer, TransferRule, Trip,
 };
 
 struct Agency {
@@ -45,6 +46,8 @@ pub(crate) fn read_feeds(paths: &[PathBuf]) -> Result<Timetable, FeedError> {
         shapes: Vec::new(),
         services: Vec::new(),
         transfers: Vec::new(),
+        station_walks: Vec::new(),
+        entrances: Vec::new(),
         station_count: 0,
         latest_time_s: 0,
     };
@@ -102,7 +105,7 @@ fn read_agencies(archive: &mut FeedArchive) -> Result<FeedAgencies, FeedError> {
     })
 }
 
-struct Ids {
+pub(crate) struct Ids {
     column: Column,
     index_of: HashMap<String, u32>,
 }
@@ -126,7 +129,7 @@ impl Ids {
         }
     }
 
-    fn find(&self, row: &Row, reference: Column) -> Result<u32, FeedError> {
+    pub fn find(&self, row: &Row, reference: Column) -> Result<u32, FeedError> {
         self.index_of
             .get(row.text(reference)?)
             .copied()
@@ -166,6 +169,7 @@ fn read_feed(
     let first_stop = timetable.stops.len();
     let skipped = read_stop_times(archive, &trips, &frequencies, &mut places, timetable)?;
     let skipped_route_or_trip_transfers = read_transfers(archive, &places, timetable)?;
+    read_station_walks(archive, &places, timetable)?;
     let info = read_feed_info(archive)?;
 
     timetable.feeds.push(Feed {
@@ -186,15 +190,37 @@ fn read_feed(
     Ok(())
 }
 
-struct Platform {
+pub(crate) struct Platform {
     name: Option<String>,
-    coord: Coord,
-    station: Option<u32>,
-    stop: Option<u32>,
+    pub coord: Coord,
+    pub station: Option<u32>,
+    pub stop_access: Option<StopAccess>,
+    pub stop: Option<u32>,
 }
 
-struct Places {
-    platforms: Vec<Platform>,
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopAccess {
+    ThroughEntrances,
+    FromTheStreet,
+}
+
+pub(crate) struct StationEntrance {
+    pub coord: Coord,
+    pub station: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StationPoint {
+    Platform(usize),
+    Entrance(usize),
+    Node,
+}
+
+pub(crate) struct Places {
+    pub platforms: Vec<Platform>,
+    pub entrances: Vec<StationEntrance>,
+    pub station_points: Vec<StationPoint>,
+    pub station_point_ids: Ids,
     platform_ids: Ids,
     station_ids: Ids,
 }
@@ -202,6 +228,7 @@ struct Places {
 // gtfs location_type values
 const PLATFORM: u8 = 0;
 const STATION: u8 = 1;
+const ENTRANCE: u8 = 2;
 const BOARDING_AREA: u8 = 4;
 
 fn read_places(archive: &mut FeedArchive, timetable: &mut Timetable) -> Result<Places, FeedError> {
@@ -218,6 +245,12 @@ fn read_places(archive: &mut FeedArchive, timetable: &mut Timetable) -> Result<P
             kind => Ok(kind.unwrap_or(PLATFORM)),
         }
     };
+    let coord_of = |row: &Row| -> Result<Coord, FeedError> {
+        Ok(Coord::new(
+            row.degrees(stop_lat, 90.0)?,
+            row.degrees(stop_lon, 180.0)?,
+        ))
+    };
     table.for_each_row(|row| {
         if kind_of(row)? == STATION {
             station_ids.insert(row, timetable.station_count)?;
@@ -228,6 +261,7 @@ fn read_places(archive: &mut FeedArchive, timetable: &mut Timetable) -> Result<P
 
     let table = archive.table("stops.txt")?;
     let parent_station = table.optional_column("parent_station");
+    let stop_access = table.optional_column("stop_access");
     let mut platforms = Vec::new();
     let mut platform_ids = Ids::new(stop_id);
     table.for_each_row(|row| {
@@ -237,14 +271,55 @@ fn read_places(archive: &mut FeedArchive, timetable: &mut Timetable) -> Result<P
         platform_ids.insert(row, platforms.len())?;
         platforms.push(Platform {
             name: row.optional_text(stop_name).map(str::to_string),
-            coord: Coord::new(row.degrees(stop_lat, 90.0)?, row.degrees(stop_lon, 180.0)?),
+            coord: coord_of(row)?,
             station: station_ids.find_optional(row, parent_station)?,
+            stop_access: match row.optional_text(stop_access) {
+                None => None,
+                Some("0") => Some(StopAccess::ThroughEntrances),
+                Some("1") => Some(StopAccess::FromTheStreet),
+                Some(_) => return Err(row.invalid(stop_access)),
+            },
             stop: None,
         });
         Ok(())
     })?;
+
+    let mut station_points: Vec<StationPoint> =
+        (0..platforms.len()).map(StationPoint::Platform).collect();
+    let mut station_point_ids = Ids::new(stop_id);
+    let mut entrances = Vec::new();
+    let table = archive.table("stops.txt")?;
+    table.for_each_row(|row| {
+        match kind_of(row)? {
+            STATION => {}
+            PLATFORM => {
+                let platform = platform_ids.find(row, stop_id)?;
+                station_point_ids.insert(row, platform as usize)?;
+            }
+            BOARDING_AREA => {
+                let platform = platform_ids.find(row, parent_station)?;
+                station_point_ids.insert(row, platform as usize)?;
+            }
+            ENTRANCE => {
+                station_point_ids.insert(row, station_points.len())?;
+                station_points.push(StationPoint::Entrance(entrances.len()));
+                entrances.push(StationEntrance {
+                    coord: coord_of(row)?,
+                    station: station_ids.find(row, parent_station)?,
+                });
+            }
+            _ => {
+                station_point_ids.insert(row, station_points.len())?;
+                station_points.push(StationPoint::Node);
+            }
+        }
+        Ok(())
+    })?;
     Ok(Places {
         platforms,
+        entrances,
+        station_points,
+        station_point_ids,
         platform_ids,
         station_ids,
     })
@@ -600,6 +675,7 @@ fn read_stop_times(
                     name: platform.name.clone(),
                     coord: platform.coord,
                     station: platform.station,
+                    street_access: StreetAccess::NotInTheFeed,
                 });
                 platform.stop = Some(stop);
                 stop

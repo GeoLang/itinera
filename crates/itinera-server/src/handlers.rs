@@ -46,16 +46,21 @@ pub fn router(state: AppState) -> Router {
         .route("/readyz", get(readiness_handler))
         .route("/metrics", get(metrics::metrics_handler))
         .layer(middleware::from_fn_with_state(
-            platform_auth::TokenGate::new(std::env::var_os("ITINERA_JWT_SECRET").map(|secret| {
-                secret
-                    .into_string()
-                    .unwrap_or_else(|_| panic!("ITINERA_JWT_SECRET is set but not UTF-8"))
-            })),
+            platform_auth::TokenGate::new(signing_secret()),
             platform_auth::auth_middleware,
         ))
         .layer(TraceLayer::new_for_http())
         .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+fn signing_secret() -> Option<String> {
+    const VARIABLE: &str = "ITINERA_JWT_SECRET";
+    let secret = std::env::var_os(VARIABLE)?
+        .into_string()
+        .unwrap_or_else(|_| panic!("{VARIABLE} is set but not UTF-8"));
+    platform_auth::check_signing_secret(VARIABLE, &secret).unwrap_or_else(|weak| panic!("{weak}"));
+    Some(secret)
 }
 
 // === Request/Response types ===
