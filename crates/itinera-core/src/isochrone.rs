@@ -3,7 +3,9 @@ use std::collections::BinaryHeap;
 
 use geo::ConcaveHull;
 use geo::concave_hull::ConcaveHullOptions;
-use itinera_graph::{Coord, Graph, NodeId, SpeedProfile};
+use itinera_graph::{Coord, Graph, NodeId, RoadPoint, SpeedProfile};
+
+use crate::search_end::search_starts;
 
 /// Default hull concavity. Lower values hug the network more closely, infinity gives a convex hull.
 pub const DEFAULT_CONCAVITY: f64 = 2.0;
@@ -48,11 +50,11 @@ impl Ord for IsoState {
 
 /// Compute an isochrone: all nodes reachable from `source` within `max_seconds`.
 ///
-/// Returns reachable nodes with their travel times, plus a concave hull boundary.
+/// Returns reachable nodes with their travel times, plus a concave hull around them and `source`.
 /// See [`DEFAULT_CONCAVITY`] for the `concavity` argument.
 pub fn isochrone(
     graph: &Graph,
-    source: NodeId,
+    source: impl Into<RoadPoint>,
     max_seconds: f64,
     profile: &SpeedProfile,
     concavity: f64,
@@ -62,20 +64,18 @@ pub fn isochrone(
     let mut visited = vec![false; n];
     let mut reachable = Vec::new();
 
-    let src_idx = source.0 as usize;
-    if src_idx >= n {
-        return IsochroneResult {
-            nodes: Vec::new(),
-            boundary: Vec::new(),
-        };
-    }
-
-    dist[src_idx] = 0.0;
+    let source = source.into();
     let mut heap = BinaryHeap::new();
-    heap.push(IsoState {
-        cost: 0.0,
-        node: source,
-    });
+    for start in search_starts(graph, &source, profile) {
+        let node_idx = start.node.0 as usize;
+        if start.cost <= max_seconds && start.cost < dist[node_idx] {
+            dist[node_idx] = start.cost;
+            heap.push(IsoState {
+                cost: start.cost,
+                node: start.node,
+            });
+        }
+    }
 
     while let Some(IsoState { cost, node }) = heap.pop() {
         let node_idx = node.0 as usize;
@@ -111,10 +111,13 @@ pub fn isochrone(
         }
     }
 
-    let coords: Vec<Coord> = reachable
+    let mut coords: Vec<Coord> = reachable
         .iter()
         .filter_map(|(nid, _)| graph.node_coord(*nid))
         .collect();
+    if let RoadPoint::AlongRoad { coord, .. } = source {
+        coords.push(coord);
+    }
 
     let boundary = concave_hull(&coords, concavity);
 

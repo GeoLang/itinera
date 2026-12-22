@@ -161,23 +161,20 @@ async fn od_matrix_returns_travel_time_per_pair() {
 
     assert_eq!(entries[0]["origin_index"], 0);
     assert_eq!(entries[0]["destination_index"], 0);
-    assert_eq!(entries[0]["origin_node"], 0);
-    assert_eq!(entries[0]["destination_node"], 1);
     assert_eq!(entries[0]["duration_s"].as_f64().unwrap(), 72.0);
 
     // 0 -> 3 goes through node 1, two hops of 72 s
     assert_eq!(entries[1]["destination_index"], 1);
-    assert_eq!(entries[1]["destination_node"], 3);
     assert_eq!(entries[1]["duration_s"].as_f64().unwrap(), 144.0);
 }
 
 #[tokio::test]
-async fn od_matrix_has_an_entry_for_every_point_when_two_snap_to_one_node() {
+async fn od_matrix_has_an_entry_for_every_point_when_two_snap_to_one_junction() {
     let (status, body) = post_json(
         diamond(),
         "/network/od-matrix",
         json!({
-            "origins": [point(48.00, 2.00), point(48.0001, 2.00)],
+            "origins": [point(48.00, 2.00), point(47.9999, 2.00)],
             "destinations": [point(48.01, 2.00), point(48.0101, 2.00)],
         }),
     )
@@ -296,20 +293,18 @@ async fn closest_facility_picks_the_cheapest_facility() {
     let assignments = body["assignments"].as_array().unwrap();
     assert_eq!(assignments.len(), 1);
     assert_eq!(assignments[0]["demand_index"], 0);
-    assert_eq!(assignments[0]["demand_node"], 0);
     // node 1 at 72 s beats node 3 at 144 s
     assert_eq!(assignments[0]["facility_index"], 1);
-    assert_eq!(assignments[0]["facility_node"], 1);
     assert_eq!(assignments[0]["duration_s"].as_f64().unwrap(), 72.0);
 }
 
 #[tokio::test]
-async fn closest_facility_assigns_every_demand_point_when_two_snap_to_one_node() {
+async fn closest_facility_assigns_every_demand_point_when_two_snap_to_one_junction() {
     let (status, body) = post_json(
         diamond(),
         "/network/closest-facility",
         json!({
-            "demand_points": [point(48.00, 2.00), point(48.0001, 2.00)],
+            "demand_points": [point(48.00, 2.00), point(47.9999, 2.00)],
             "facilities": [point(48.01, 2.01), point(48.01, 2.00)],
         }),
     )

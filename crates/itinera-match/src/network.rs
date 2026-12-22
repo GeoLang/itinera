@@ -3,7 +3,7 @@ use rstar::primitives::{GeomWithData, Rectangle};
 use rstar::{AABB, RTree};
 use uuid::Uuid;
 
-use crate::geo::{METERS_PER_DEGREE, lon_lat_coord, point_to_segment_distance};
+use crate::geo::{METERS_PER_DEGREE, lon_lat_coord};
 use crate::types::RoadSegment;
 
 /// Bounding rectangle of a segment's geometry, tagged with its index in `segments`.
@@ -42,17 +42,20 @@ impl RoadNetwork {
             .collect();
         nearby.sort_unstable();
 
+        let point = Coord::new(lat, lon);
         let mut result = Vec::new();
         for idx in nearby {
             let seg = &self.segments[idx];
             let mut best_dist = f64::MAX;
             let mut best_snap = [lon, lat];
             for w in seg.geometry.windows(2) {
-                let (_d, snap) = point_to_segment_distance([lon, lat], w[0], w[1]);
-                let d_m = Coord::new(lat, lon).distance_to(lon_lat_coord(snap));
+                let snap = point
+                    .closest_on_segment(lon_lat_coord(w[0]), lon_lat_coord(w[1]))
+                    .coord;
+                let d_m = point.distance_to(snap);
                 if d_m < best_dist {
                     best_dist = d_m;
-                    best_snap = snap;
+                    best_snap = [snap.lon, snap.lat];
                 }
             }
             if best_dist <= radius_m {
@@ -185,8 +188,9 @@ mod tests {
                         .geometry
                         .windows(2)
                         .map(|w| {
-                            let (_d, snap) = point_to_segment_distance([lon, lat], w[0], w[1]);
-                            Coord::new(lat, lon).distance_to(lon_lat_coord(snap))
+                            let point = Coord::new(lat, lon);
+                            let (start, end) = (lon_lat_coord(w[0]), lon_lat_coord(w[1]));
+                            point.distance_to(point.closest_on_segment(start, end).coord)
                         })
                         .fold(f64::MAX, f64::min);
                     (best <= radius_m).then_some(idx)

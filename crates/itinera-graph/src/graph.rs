@@ -1,16 +1,25 @@
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
-use rstar::{RTree, primitives::GeomWithData};
+use rstar::primitives::{GeomWithData, Rectangle};
+use rstar::{AABB, RTree};
 use serde::{Deserialize, Serialize};
 
 use crate::turn::RestrictionType;
 use crate::{
-    BoundingBox, Coord, DirectedWay, Edge, Node, NodeId, SavedFile, SavedFileError, SpeedProfile,
-    TravelMode, TurnRestriction,
+    BoundingBox, Coord, DirectedWay, EARTH_RADIUS_M, Edge, EdgePosition, Node, NodeId, RoadPoint,
+    SavedFile, SavedFileError, SegmentPoint, SpeedProfile, TravelMode, TurnRestriction,
 };
 
 type IndexedPoint = GeomWithData<[f64; 3], u32>;
+type IndexedEdge = GeomWithData<Rectangle<[f64; 3]>, u32>;
+
+struct ClosestOnEdge {
+    edge_index: usize,
+    distance_m: f64,
+    segment: usize,
+    point: SegmentPoint,
+}
 
 const GRAPH_FILE: SavedFile = SavedFile {
     magic: "itinera-graph-v5",
@@ -52,6 +61,8 @@ pub struct Graph {
     #[serde(skip)]
     rtree: OnceLock<RTree<IndexedPoint>>,
     #[serde(skip)]
+    edge_rtree: OnceLock<RTree<IndexedEdge>>,
+    #[serde(skip)]
     node_coverage: OnceLock<Option<BoundingBox>>,
 }
 
@@ -66,6 +77,7 @@ impl Clone for Graph {
             restrictions: self.restrictions.clone(),
             declared_bounds: self.declared_bounds,
             rtree: OnceLock::new(),
+            edge_rtree: OnceLock::new(),
             node_coverage: OnceLock::new(),
         }
     }
@@ -129,6 +141,7 @@ impl Graph {
             restrictions: BTreeMap::new(),
             declared_bounds: None,
             rtree: OnceLock::new(),
+            edge_rtree: OnceLock::new(),
             node_coverage: OnceLock::new(),
         };
         let _ = graph.spatial_index();
@@ -211,7 +224,7 @@ impl Graph {
         label: &str,
         coord: Coord,
         profile: &SpeedProfile,
-    ) -> Result<NodeId, String> {
+    ) -> Result<RoadPoint, String> {
         let coverage = self.coverage().ok_or_else(empty_network)?;
         if !coverage.contains(coord) {
             return Err(format!(
@@ -224,22 +237,146 @@ impl Graph {
                 coverage.max_lat
             ));
         }
-        self.spatial_index()
-            .nearest_neighbor_iter(&on_unit_sphere(coord))
-            .map(|point| NodeId(point.data))
-            .find(|&node| self.has_road_open_to(node, profile))
-            .ok_or_else(|| {
-                format!(
-                    "the loaded road network has no road open to the {:?} profile",
-                    profile.mode
-                )
-            })
+        let closest = self.closest_open_edge(coord, profile).ok_or_else(|| {
+            format!(
+                "the loaded road network has no road open to the {:?} profile",
+                profile.mode
+            )
+        })?;
+        Ok(self.road_point(&closest, profile))
     }
 
-    fn has_road_open_to(&self, node: NodeId, profile: &SpeedProfile) -> bool {
-        let is_open = |edge: &Edge| self.edge_weight(edge, profile) < f64::INFINITY;
-        self.outgoing_edges(node).iter().any(is_open)
-            || self.incoming_edges(node).into_iter().any(is_open)
+    #[must_use]
+    pub fn road_point_coord(&self, point: &RoadPoint) -> Coord {
+        match point {
+            RoadPoint::Junction(node) => self.nodes[node.0 as usize].coord,
+            RoadPoint::AlongRoad { coord, .. } => *coord,
+        }
+    }
+
+    fn is_open_to(&self, edge: &Edge, profile: &SpeedProfile) -> bool {
+        self.edge_weight(edge, profile) < f64::INFINITY
+    }
+
+    fn edge_line(&self, edge: &Edge) -> Vec<Coord> {
+        let end_coord = |node: NodeId| self.nodes[node.0 as usize].coord;
+        [
+            &[end_coord(edge.from)],
+            edge.geometry.as_slice(),
+            &[end_coord(edge.to)],
+        ]
+        .concat()
+    }
+
+    fn closest_open_edge(&self, coord: Coord, profile: &SpeedProfile) -> Option<ClosestOnEdge> {
+        let mut closest: Option<ClosestOnEdge> = None;
+        for (indexed, squared_distance_to_box) in self
+            .edge_index()
+            .nearest_neighbor_iter_with_distance_2(&on_unit_sphere(coord))
+        {
+            let distance_to_box_m = squared_distance_to_box.sqrt() * EARTH_RADIUS_M;
+            if closest
+                .as_ref()
+                .is_some_and(|closest| closest.distance_m <= distance_to_box_m)
+            {
+                break;
+            }
+            let edge_index = indexed.data as usize;
+            let edge = &self.edges[edge_index];
+            if !self.is_open_to(edge, profile) {
+                continue;
+            }
+            for (segment, ends) in self.edge_line(edge).windows(2).enumerate() {
+                let point = coord.closest_on_segment(ends[0], ends[1]);
+                let distance_m = coord.distance_to(point.coord);
+                if closest
+                    .as_ref()
+                    .is_none_or(|closest| distance_m < closest.distance_m)
+                {
+                    closest = Some(ClosestOnEdge {
+                        edge_index,
+                        distance_m,
+                        segment,
+                        point,
+                    });
+                }
+            }
+        }
+        closest
+    }
+
+    fn road_point(&self, closest: &ClosestOnEdge, profile: &SpeedProfile) -> RoadPoint {
+        let edge = &self.edges[closest.edge_index];
+        let bends_before = closest.segment;
+        let SegmentPoint { coord, fraction } = closest.point;
+        if bends_before == 0 && fraction == 0.0 {
+            return RoadPoint::Junction(edge.from);
+        }
+        if bends_before == edge.geometry.len() && fraction == 1.0 {
+            return RoadPoint::Junction(edge.to);
+        }
+
+        let line = self.edge_line(edge);
+        let length_m = |line: &[Coord]| -> f64 {
+            line.windows(2)
+                .map(|ends| ends[0].distance_to(ends[1]))
+                .sum()
+        };
+        let (line_before, line_after) = line.split_at(bends_before + 1);
+        let before_m = length_m(line_before) + line_before[bends_before].distance_to(coord);
+        let after_m = coord.distance_to(line_after[0]) + length_m(line_after);
+        let edge_fraction = before_m / (before_m + after_m);
+
+        let is_other_direction = |other: &Edge| {
+            other.to == edge.from
+                && other.way_id == edge.way_id
+                && other.geometry.iter().eq(edge.geometry.iter().rev())
+        };
+        let first_leaving = self.offsets[edge.to.0 as usize] as usize;
+        let other_direction = self
+            .outgoing_edges(edge.to)
+            .iter()
+            .enumerate()
+            .map(|(nth, other)| (first_leaving + nth, other))
+            .find(|&(other_index, other)| {
+                other_index != closest.edge_index
+                    && is_other_direction(other)
+                    && self.is_open_to(other, profile)
+            });
+
+        let mut positions = vec![EdgePosition {
+            edge_index: closest.edge_index,
+            edge: edge.clone(),
+            bends_before,
+            fraction: edge_fraction,
+        }];
+        positions.extend(other_direction.map(|(edge_index, other)| EdgePosition {
+            edge_index,
+            edge: other.clone(),
+            bends_before: edge.geometry.len() - bends_before,
+            fraction: 1.0 - edge_fraction,
+        }));
+        RoadPoint::AlongRoad { coord, positions }
+    }
+
+    fn edge_index(&self) -> &RTree<IndexedEdge> {
+        self.edge_rtree.get_or_init(|| {
+            RTree::bulk_load(
+                self.edges
+                    .iter()
+                    .zip(0..)
+                    .map(|(edge, edge_index)| {
+                        let line: Vec<[f64; 3]> = self
+                            .edge_line(edge)
+                            .into_iter()
+                            .map(on_unit_sphere)
+                            .collect();
+                        let bounds = Rectangle::from_aabb(AABB::from_points(&line));
+                        GeomWithData::new(bounds, edge_index)
+                    })
+                    .collect(),
+            )
+        })
     }
 
     fn spatial_index(&self) -> &RTree<IndexedPoint> {
@@ -601,14 +738,122 @@ mod tests {
     }
 
     #[test]
-    fn snapping_inside_the_coverage_returns_the_nearest_node() {
+    fn snapping_past_the_end_of_every_road_returns_the_junction() {
         let graph = sample_graph();
 
-        let node = graph
-            .snap_within_coverage("origin", Coord::new(48.8567, 2.3523), &SpeedProfile::car())
+        let point = graph
+            .snap_within_coverage("origin", Coord::new(48.8560, 2.3530), &SpeedProfile::car())
             .unwrap();
 
-        assert_eq!(node, NodeId(0));
+        assert_eq!(point, RoadPoint::Junction(NodeId(0)));
+    }
+
+    // 0 to 1 along the parallel at 48 with one bend a quarter of the way
+    fn bent_road(directions: &[bool]) -> Graph {
+        let nodes = [(0, 2.00), (1, 2.04)]
+            .map(|(id, lon)| Node {
+                id: NodeId(id),
+                coord: Coord::new(48.0, lon),
+                osm_id: i64::from(id),
+            })
+            .to_vec();
+        let edges = directions
+            .iter()
+            .map(|&runs_against_way| Edge {
+                from: NodeId(u32::from(runs_against_way)),
+                to: NodeId(u32::from(!runs_against_way)),
+                distance_m: 4000.0,
+                duration_s: 0.0,
+                way_id: 1,
+                road_class: 5,
+                oneway: directions.len() == 1,
+                runs_against_way,
+                open_to: TravelModes::ALL,
+                name: None,
+                geometry: vec![Coord::new(48.0, 2.01)],
+            })
+            .collect();
+        Graph::build(nodes, edges)
+    }
+
+    fn snapped(graph: &Graph, lat: f64, lon: f64) -> RoadPoint {
+        graph
+            .snap_within_coverage("origin", Coord::new(lat, lon), &SpeedProfile::car())
+            .unwrap()
+    }
+
+    #[test]
+    fn a_point_beside_a_long_road_snaps_to_the_road_and_splits_both_directions() {
+        let graph = bent_road(&[false, true]);
+        let bend = Coord::new(48.0, 2.01);
+
+        let point = snapped(&graph, 48.001, 2.02);
+
+        let coord = graph.road_point_coord(&point);
+        assert!(coord.distance_to(Coord::new(48.0, 2.02)) < 1e-6);
+        let mut departing = point.departing_edges();
+        departing.sort_by_key(|edge| edge.to);
+        let [back, ahead] = departing.as_slice() else {
+            panic!("{departing:?}");
+        };
+        assert_eq!((back.to, ahead.to), (NodeId(0), NodeId(1)));
+        assert!((back.distance_m - 2000.0).abs() < 0.01);
+        assert!((ahead.distance_m - 2000.0).abs() < 0.01);
+        assert_eq!(back.geometry, [coord, bend]);
+        assert_eq!(ahead.geometry, [coord]);
+
+        let mut arriving = point.arriving_edges();
+        arriving.sort_by_key(|edge| edge.from);
+        assert_eq!(arriving[0].geometry, [bend, coord]);
+        assert_eq!(arriving[1].geometry, [coord]);
+    }
+
+    #[test]
+    fn a_point_on_a_one_way_road_leaves_only_towards_its_end() {
+        let graph = bent_road(&[false]);
+
+        let point = snapped(&graph, 48.001, 2.02);
+
+        let ends: Vec<NodeId> = point.departing_edges().iter().map(|edge| edge.to).collect();
+        let starts: Vec<NodeId> = point
+            .arriving_edges()
+            .iter()
+            .map(|edge| edge.from)
+            .collect();
+        assert_eq!(ends, [NodeId(1)]);
+        assert_eq!(starts, [NodeId(0)]);
+    }
+
+    #[test]
+    fn two_points_on_one_road_are_joined_directly_only_in_a_direction_it_allows() {
+        let two_way = bent_road(&[false, true]);
+        let one_way = bent_road(&[false]);
+        let bend = Coord::new(48.0, 2.01);
+        let joined = |graph: &Graph, from: f64, to: f64| {
+            snapped(graph, 48.001, from).direct_edge_to(&snapped(graph, 48.001, to))
+        };
+
+        for (from, to) in [(2.005, 2.03), (2.03, 2.005)] {
+            let edge = joined(&two_way, from, to).unwrap();
+            assert!((edge.distance_m - 2500.0).abs() < 0.01);
+            assert_eq!(edge.geometry.len(), 3);
+            assert_eq!(edge.geometry[1], bend);
+        }
+        assert!(joined(&one_way, 2.005, 2.03).is_some());
+        assert_eq!(joined(&one_way, 2.03, 2.005), None);
+        assert_eq!(joined(&one_way, 2.02, 2.02).unwrap().distance_m, 0.0);
+    }
+
+    #[test]
+    fn a_restored_graph_snaps_to_the_same_point_on_a_road() {
+        let graph = bent_road(&[false, true]);
+
+        let restored = Graph::from_bytes(&graph.to_bytes()).unwrap();
+
+        assert_eq!(
+            snapped(&restored, 48.001, 2.02),
+            snapped(&graph, 48.001, 2.02)
+        );
     }
 
     fn two_node_road(id: u32, lat: f64, lon: f64, road_class: u8) -> (Vec<Node>, Edge) {
@@ -647,7 +892,7 @@ mod tests {
         assert_eq!(graph.nearest_node(point), Some(NodeId(2)));
         assert_eq!(
             graph.snap_within_coverage("origin", point, &SpeedProfile::car()),
-            Ok(NodeId(2))
+            Ok(RoadPoint::Junction(NodeId(2)))
         );
     }
 
@@ -660,8 +905,14 @@ mod tests {
         let point = Coord::new(48.0, 2.0);
         let snap = |profile: SpeedProfile| graph.snap_within_coverage("origin", point, &profile);
 
-        assert_eq!(snap(SpeedProfile::car()), Ok(NodeId(0)));
-        assert_eq!(snap(SpeedProfile::pedestrian()), Ok(NodeId(2)));
+        assert_eq!(
+            snap(SpeedProfile::car()),
+            Ok(RoadPoint::Junction(NodeId(0)))
+        );
+        assert_eq!(
+            snap(SpeedProfile::pedestrian()),
+            Ok(RoadPoint::Junction(NodeId(2)))
+        );
 
         let (motorway_nodes, _) = two_node_road(0, 48.0, 2.0, 1);
         let motorway_only = Graph::build(motorway_nodes, vec![motorway]);

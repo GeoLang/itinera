@@ -1,11 +1,11 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::ops::ControlFlow;
 
-use itinera_graph::{Coord, DirectedWay, Edge, Graph, NodeId, SpeedProfile};
+use itinera_graph::{Coord, DirectedWay, Edge, Graph, NodeId, RoadPoint, SpeedProfile};
 
 use crate::error::RoutingError;
 use crate::route::{Route, route_from_edges};
+use crate::search_end::{SearchEnd, cheapest_partial_edge, search_goals, search_starts};
 
 /// State with f-score for A*.
 #[derive(Debug, Clone)]
@@ -52,32 +52,41 @@ type PreviousEdges<'graph> = HashMap<NodeAndIncomingWay, (NodeAndIncomingWay, &'
 
 fn search<'graph>(
     graph: &'graph Graph,
-    source: NodeId,
+    starts: &[SearchEnd],
     profile: &SpeedProfile,
     heuristic: impl Fn(NodeId) -> f64,
-    mut on_settled: impl FnMut(NodeId, DirectedWay, f64) -> ControlFlow<()>,
+    mut cost_limit_after_settling: impl FnMut(NodeId, DirectedWay, f64) -> f64,
 ) -> PreviousEdges<'graph> {
     let mut g_scores: HashMap<NodeAndIncomingWay, f64> = HashMap::new();
     let mut prev = PreviousEdges::new();
     let mut settled: HashSet<NodeAndIncomingWay> = HashSet::new();
 
-    g_scores.insert((source.0, DirectedWay::NONE), 0.0);
-
     let mut heap = BinaryHeap::new();
-    heap.push(AStarState {
-        f_score: heuristic(source),
-        g_score: 0.0,
-        node: source,
-        incoming_way: DirectedWay::NONE,
-    });
+    for start in starts {
+        let g_score = g_scores
+            .entry((start.node.0, start.way))
+            .or_insert(f64::INFINITY);
+        *g_score = g_score.min(start.cost);
+        heap.push(AStarState {
+            f_score: start.cost + heuristic(start.node),
+            g_score: start.cost,
+            node: start.node,
+            incoming_way: start.way,
+        });
+    }
 
+    let mut cost_limit = f64::INFINITY;
     while let Some(AStarState {
+        f_score,
         g_score,
         node,
         incoming_way,
-        ..
     }) = heap.pop()
     {
+        if f_score >= cost_limit {
+            break;
+        }
+
         let key = (node.0, incoming_way);
         if !settled.insert(key) {
             continue;
@@ -87,9 +96,7 @@ fn search<'graph>(
             continue;
         }
 
-        if on_settled(node, incoming_way, g_score).is_break() {
-            break;
-        }
+        cost_limit = cost_limit_after_settling(node, incoming_way, g_score);
 
         for edge in graph.outgoing_edges(node) {
             let weight = graph.edge_weight(edge, profile);
@@ -123,82 +130,127 @@ fn search<'graph>(
 
 pub(crate) fn astar_search(
     graph: &Graph,
-    source: NodeId,
-    target: NodeId,
+    source: &RoadPoint,
+    target: &RoadPoint,
     profile: &SpeedProfile,
     heuristic: fn(Coord, Coord) -> f64,
 ) -> Result<Route, RoutingError> {
     if graph.num_nodes() == 0 {
         return Err(RoutingError::EmptyGraph);
     }
-    if graph.node_coord(source).is_none() {
-        return Err(RoutingError::NodeNotFound(source.0));
+    for point in [source, target] {
+        if let RoadPoint::Junction(node) = point
+            && graph.node_coord(*node).is_none()
+        {
+            return Err(RoutingError::NodeNotFound(node.0));
+        }
     }
-    let target_coord = graph
-        .node_coord(target)
-        .ok_or(RoutingError::NodeNotFound(target.0))?;
 
-    let mut arrival: Option<(DirectedWay, f64)> = None;
+    let starts = search_starts(graph, source, profile);
+    let goals = search_goals(graph, target, profile);
+    let target_coord = graph.road_point_coord(target);
+    let direct_edge = source.direct_edge_to(target);
+    let mut duration_s = direct_edge
+        .as_ref()
+        .map_or(f64::INFINITY, |edge| graph.edge_weight(edge, profile));
+    let mut arrival: Option<(NodeAndIncomingWay, &SearchEnd)> = None;
     let prev = search(
         graph,
-        source,
+        &starts,
         profile,
         |node| heuristic(graph.nodes[node.0 as usize].coord, target_coord),
-        |node, incoming_way, duration_s| {
-            if node != target {
-                return ControlFlow::Continue(());
+        |node, incoming_way, node_duration_s| {
+            for goal in goals.iter().filter(|goal| goal.node == node) {
+                if graph.turn_is_banned(node, incoming_way, goal.way, profile.mode) {
+                    continue;
+                }
+                let arrival_s = node_duration_s + goal.cost;
+                if arrival_s < duration_s {
+                    duration_s = arrival_s;
+                    arrival = Some(((node.0, incoming_way), goal));
+                }
             }
-            arrival = Some((incoming_way, duration_s));
-            ControlFlow::Break(())
+            duration_s
         },
     );
 
-    let Some((arrival_way, duration_s)) = arrival else {
+    if duration_s == f64::INFINITY {
+        let describe = |point: &RoadPoint| {
+            let coord = graph.road_point_coord(point);
+            format!("{}, {}", coord.lat, coord.lon)
+        };
         return Err(RoutingError::NoRoute {
-            from: format!("{source:?}"),
-            to: format!("{target:?}"),
+            from: describe(source),
+            to: describe(target),
         });
-    };
+    }
 
     let mut edges = Vec::new();
-    let mut current = (target.0, arrival_way);
-    while current.0 != source.0 {
-        let (previous, edge) = prev[&current];
-        edges.push(edge);
-        current = previous;
+    if let Some((last_junction, goal)) = arrival {
+        edges.extend(&goal.partial_edge);
+        let mut current = last_junction;
+        while let Some(&(previous, edge)) = prev.get(&current) {
+            edges.push(edge);
+            current = previous;
+        }
+        edges.extend(cheapest_partial_edge(&starts, NodeId(current.0), current.1));
+        edges.reverse();
+    } else {
+        edges.extend(&direct_edge);
     }
-    edges.reverse();
 
-    Ok(route_from_edges(graph, source, &edges, profile, duration_s))
+    Ok(route_from_edges(
+        graph, source, target, &edges, profile, duration_s,
+    ))
 }
 
 pub(crate) fn travel_times(
     graph: &Graph,
-    source: NodeId,
-    targets: &[NodeId],
+    source: &RoadPoint,
+    targets: &[RoadPoint],
     profile: &SpeedProfile,
 ) -> Vec<Option<f64>> {
-    let mut seconds_to: HashMap<NodeId, f64> = HashMap::new();
-    let mut unreached: HashSet<NodeId> = targets.iter().copied().collect();
+    let mut seconds_to: Vec<f64> = targets
+        .iter()
+        .map(|target| {
+            source
+                .direct_edge_to(target)
+                .map_or(f64::INFINITY, |edge| graph.edge_weight(&edge, profile))
+        })
+        .collect();
+    let mut goals_at: HashMap<NodeId, Vec<(usize, SearchEnd)>> = HashMap::new();
+    for (target_index, target) in targets.iter().enumerate() {
+        for goal in search_goals(graph, target, profile) {
+            goals_at
+                .entry(goal.node)
+                .or_default()
+                .push((target_index, goal));
+        }
+    }
+
+    let longest = |seconds_to: &[f64]| seconds_to.iter().copied().fold(0.0, f64::max);
+    let mut longest_s = longest(&seconds_to);
     search(
         graph,
-        source,
+        &search_starts(graph, source, profile),
         profile,
         |_| 0.0,
-        |node, _, duration_s| {
-            if unreached.remove(&node) {
-                seconds_to.insert(node, duration_s);
+        |node, incoming_way, node_duration_s| {
+            for (target_index, goal) in goals_at.get(&node).into_iter().flatten() {
+                let arrival_s = node_duration_s + goal.cost;
+                if arrival_s < seconds_to[*target_index]
+                    && !graph.turn_is_banned(node, incoming_way, goal.way, profile.mode)
+                {
+                    seconds_to[*target_index] = arrival_s;
+                    longest_s = longest(&seconds_to);
+                }
             }
-            if unreached.is_empty() {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
+            longest_s
         },
     );
-    targets
-        .iter()
-        .map(|target| seconds_to.get(target).copied())
+    seconds_to
+        .into_iter()
+        .map(|seconds| (seconds < f64::INFINITY).then_some(seconds))
         .collect()
 }
 
@@ -208,11 +260,17 @@ pub(crate) fn travel_times(
 /// due to directed search toward the target.
 pub fn astar(
     graph: &Graph,
-    source: NodeId,
-    target: NodeId,
+    source: impl Into<RoadPoint>,
+    target: impl Into<RoadPoint>,
     profile: &SpeedProfile,
 ) -> Result<Route, RoutingError> {
-    astar_search(graph, source, target, profile, travel_time_heuristic)
+    astar_search(
+        graph,
+        &source.into(),
+        &target.into(),
+        profile,
+        travel_time_heuristic,
+    )
 }
 
 #[cfg(test)]

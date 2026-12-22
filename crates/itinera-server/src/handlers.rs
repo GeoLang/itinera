@@ -17,7 +17,7 @@ use itinera_core::{
     ContractionHierarchy, DEFAULT_CONCAVITY, Route, astar, dijkstra, isochrone, network_analysis,
     vrp,
 };
-use itinera_graph::{Coord, Graph, NodeId, SpeedProfile};
+use itinera_graph::{Coord, Graph, RoadPoint, SpeedProfile};
 use itinera_match::{GpsPoint, MapMatchRequest, MapMatchResult, MatchProfile, match_trace};
 
 use crate::metrics;
@@ -163,8 +163,8 @@ async fn route_handler(
         .graph
         .snap_within_coverage("destination", to, &profile)
         .map_err(bad_request)?;
-    let from_snap_distance_m = snap_distance_m(&state.graph, from, source);
-    let to_snap_distance_m = snap_distance_m(&state.graph, to, target);
+    let from_snap_distance_m = snap_distance_m(&state.graph, from, &source);
+    let to_snap_distance_m = snap_distance_m(&state.graph, to, &target);
 
     let algorithm = params.algorithm.unwrap_or_else(|| "astar".to_string());
     let hierarchy = match algorithm.as_str() {
@@ -244,6 +244,7 @@ async fn isochrone_handler(
         .graph
         .snap_within_coverage("origin", coord, &profile)
         .map_err(bad_request)?;
+    let snap_distance_m = snap_distance_m(&state.graph, coord, &source);
 
     let graph = state.graph.clone();
     let result = run_with_permit(&state.routing_permits, move || {
@@ -253,7 +254,7 @@ async fn isochrone_handler(
 
     Ok(Json(IsochroneResponse {
         reachable_nodes: result.nodes.len(),
-        snap_distance_m: snap_distance_m(&state.graph, coord, source),
+        snap_distance_m,
         boundary: result.boundary.iter().map(|c| [c.lat, c.lon]).collect(),
     }))
 }
@@ -295,8 +296,8 @@ fn hierarchy_for(
     Ok(hierarchy)
 }
 
-fn snap_distance_m(graph: &Graph, point: Coord, node: NodeId) -> f64 {
-    point.distance_to(graph.nodes[node.0 as usize].coord)
+fn snap_distance_m(graph: &Graph, requested: Coord, snapped: &RoadPoint) -> f64 {
+    requested.distance_to(graph.road_point_coord(snapped))
 }
 
 fn parse_coord(s: &str) -> Result<Coord, String> {
@@ -592,8 +593,6 @@ struct OdMatrixResponse {
 struct OdEntryResponse {
     origin_index: usize,
     destination_index: usize,
-    origin_node: u32,
-    destination_node: u32,
     duration_s: f64,
 }
 
@@ -608,8 +607,6 @@ struct ClosestFacilityResponse {
 struct FacilityAssignment {
     demand_index: usize,
     facility_index: usize,
-    demand_node: u32,
-    facility_node: u32,
     duration_s: f64,
 }
 
@@ -684,8 +681,6 @@ async fn network_od_matrix(
     .map(|entry| OdEntryResponse {
         origin_index: entry.origin_index,
         destination_index: entry.destination_index,
-        origin_node: entry.origin.0,
-        destination_node: entry.destination.0,
         duration_s: entry.cost,
     })
     .collect();
@@ -718,8 +713,6 @@ async fn network_closest_facility(
         .map(|r| FacilityAssignment {
             demand_index: r.demand_index,
             facility_index: r.facility_index,
-            demand_node: r.demand_node.0,
-            facility_node: r.facility_node.0,
             duration_s: r.cost,
         })
         .collect();
@@ -813,7 +806,7 @@ fn snap_points(
     label: &str,
     points: &[Point],
     profile: &SpeedProfile,
-) -> Result<Vec<NodeId>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<Vec<RoadPoint>, (StatusCode, Json<ErrorResponse>)> {
     points
         .iter()
         .map(|p| {

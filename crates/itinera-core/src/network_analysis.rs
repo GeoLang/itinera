@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use itinera_graph::{Graph, NodeId, SpeedProfile};
+use itinera_graph::{Graph, NodeId, RoadPoint, SpeedProfile};
 
 use crate::astar::travel_times;
 use crate::error::RoutingError;
@@ -29,8 +29,6 @@ pub struct ComponentResult {
 pub struct OdEntry {
     pub origin_index: usize,
     pub destination_index: usize,
-    pub origin: NodeId,
-    pub destination: NodeId,
     /// Travel cost (time in seconds or distance in meters depending on profile).
     pub cost: f64,
 }
@@ -40,8 +38,6 @@ pub struct OdEntry {
 pub struct ClosestFacility {
     pub demand_index: usize,
     pub facility_index: usize,
-    pub demand_node: NodeId,
-    pub facility_node: NodeId,
     pub cost: f64,
 }
 
@@ -104,22 +100,19 @@ pub fn connected_components(graph: &Graph) -> ComponentResult {
 /// Returns travel costs between all origin-destination pairs that are reachable.
 pub fn od_matrix(
     graph: &Graph,
-    origins: &[NodeId],
-    destinations: &[NodeId],
+    origins: &[RoadPoint],
+    destinations: &[RoadPoint],
     profile: &SpeedProfile,
 ) -> Vec<OdEntry> {
     let mut results = Vec::new();
 
-    for (origin_index, &origin) in origins.iter().enumerate() {
+    for (origin_index, origin) in origins.iter().enumerate() {
         let costs = travel_times(graph, origin, destinations, profile);
-        for (destination_index, (&destination, cost)) in destinations.iter().zip(costs).enumerate()
-        {
+        for (destination_index, cost) in costs.into_iter().enumerate() {
             if let Some(cost) = cost {
                 results.push(OdEntry {
                     origin_index,
                     destination_index,
-                    origin,
-                    destination,
                     cost,
                 });
             }
@@ -131,17 +124,17 @@ pub fn od_matrix(
 
 /// Find the closest facility for each demand point.
 ///
-/// For each demand node, finds the nearest facility (by travel cost).
+/// For each demand point, finds the nearest facility (by travel cost).
 pub fn closest_facility(
     graph: &Graph,
-    demand_nodes: &[NodeId],
-    facilities: &[NodeId],
+    demand_points: &[RoadPoint],
+    facilities: &[RoadPoint],
     profile: &SpeedProfile,
 ) -> Vec<ClosestFacility> {
-    let mut results = Vec::with_capacity(demand_nodes.len());
+    let mut results = Vec::with_capacity(demand_points.len());
 
-    for (demand_index, &demand_node) in demand_nodes.iter().enumerate() {
-        let closest = travel_times(graph, demand_node, facilities, profile)
+    for (demand_index, demand_point) in demand_points.iter().enumerate() {
+        let closest = travel_times(graph, demand_point, facilities, profile)
             .into_iter()
             .enumerate()
             .filter_map(|(facility_index, cost)| Some((facility_index, cost?)))
@@ -151,8 +144,6 @@ pub fn closest_facility(
             results.push(ClosestFacility {
                 demand_index,
                 facility_index,
-                demand_node,
-                facility_node: facilities[facility_index],
                 cost,
             });
         }
@@ -570,18 +561,18 @@ mod tests {
     fn test_od_matrix() {
         let graph = test_graph();
         let p = profile();
-        let origins = vec![NodeId(0)];
-        let destinations = vec![NodeId(1), NodeId(3)];
+        let origins = [NodeId(0).into()];
+        let destinations = [NodeId(1).into(), NodeId(3).into()];
 
         let matrix = od_matrix(&graph, &origins, &destinations, &p);
         assert!(!matrix.is_empty());
 
         // Should find route from 0 to 1 (direct) and 0 to 3 (via 1 or 2)
-        let to_1 = matrix.iter().find(|e| e.destination == NodeId(1));
+        let to_1 = matrix.iter().find(|e| e.destination_index == 0);
         assert!(to_1.is_some());
         assert!(to_1.unwrap().cost > 0.0);
 
-        let to_3 = matrix.iter().find(|e| e.destination == NodeId(3));
+        let to_3 = matrix.iter().find(|e| e.destination_index == 1);
         assert!(to_3.is_some());
     }
 
@@ -589,13 +580,13 @@ mod tests {
     fn test_closest_facility() {
         let graph = test_graph();
         let p = profile();
-        let demand = vec![NodeId(0)];
-        let facilities = vec![NodeId(1), NodeId(3)];
+        let demand = [NodeId(0).into()];
+        let facilities = [NodeId(1).into(), NodeId(3).into()];
 
         let results = closest_facility(&graph, &demand, &facilities, &p);
         assert_eq!(results.len(), 1);
         // Node 1 is closer to node 0 than node 3
-        assert_eq!(results[0].facility_node, NodeId(1));
+        assert_eq!(results[0].facility_index, 0);
     }
 
     #[test]

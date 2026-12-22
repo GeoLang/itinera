@@ -3,11 +3,12 @@
 //! A grid of identical streets gives every turn an equal-cost detour, so contraction adds no
 //! shortcut and a query never has to traverse one. These grids vary class and length so it does.
 
+use itinera_core::network_analysis::od_matrix;
 use itinera_core::{ContractionHierarchy, Route, dijkstra};
 use itinera_graph::turn::RestrictionType;
 use itinera_graph::{
-    Coord, DirectedWay, Edge, Graph, Node, NodeId, SpeedProfile, TravelMode, TravelModes,
-    TurnRestriction,
+    BoundingBox, Coord, DirectedWay, Edge, Graph, Node, NodeId, RoadPoint, SpeedProfile,
+    TravelMode, TravelModes, TurnRestriction,
 };
 
 const CELL_DEGREES: f64 = 0.001;
@@ -348,22 +349,31 @@ impl SplitMix64 {
 fn random_graph_with_turn_bans(random: &mut SplitMix64) -> Graph {
     let node_count = 4 + random.below(6);
     let mut edges = Vec::new();
-    for _ in 0..2 * node_count {
+    for road in 0..2 * node_count {
         let from = random.below(node_count);
         let to = random.below(node_count);
         let way_id = i64::from(1 + random.below(node_count));
         let distance_m = f64::from(100 + random.below(900));
-        edges.push(edge(from, to, way_id, distance_m));
+        // bends all lie on one meridian west of node 1, so no road crosses the bend of another
+        let bend = Coord::new(f64::from(road + 1) * CELL_DEGREES, 0.3 * CELL_DEGREES);
+        let forward = Edge {
+            geometry: vec![bend],
+            ..edge(from, to, way_id, distance_m)
+        };
+        edges.push(forward.clone());
         let is_one_way = random.below(3) == 0;
         if !is_one_way {
             edges.push(Edge {
                 runs_against_way: true,
                 name: Some((-way_id).to_string()),
-                ..edge(to, from, way_id, distance_m)
+                from: NodeId(to),
+                to: NodeId(from),
+                ..forward
             });
         }
     }
     let mut graph = Graph::build((0..node_count).map(node).collect(), edges);
+    graph.declared_bounds = Some(BoundingBox::from_corners(-1.0, -1.0, 1.0, 1.0));
 
     for _ in 0..node_count {
         let arriving = &graph.edges[random.below(graph.num_edges() as u32) as usize];
@@ -388,7 +398,7 @@ fn random_graph_with_turn_bans(random: &mut SplitMix64) -> Graph {
     graph
 }
 
-fn assert_makes_no_banned_turn(graph: &Graph, route: &Route, context: &str) {
+fn assert_makes_no_banned_turn(graph: &Graph, route: &Route, junctions: &[u32], context: &str) {
     let driven_ways: Vec<DirectedWay> = route
         .steps
         .iter()
@@ -397,9 +407,6 @@ fn assert_makes_no_banned_turn(graph: &Graph, route: &Route, context: &str) {
             DirectedWay::new(signed_way_id.abs(), signed_way_id < 0)
         })
         .collect();
-    let [_, junctions @ .., _] = route.node_ids.as_slice() else {
-        return;
-    };
     for (ways, &junction) in driven_ways.windows(2).zip(junctions) {
         assert!(
             !graph.turn_is_banned(NodeId(junction), ways[0], ways[1], TravelMode::Car),
@@ -438,8 +445,110 @@ fn ch_query_matches_dijkstra_on_random_graphs_with_turn_bans_and_one_way_roads()
                 let driven_s: f64 = route.steps.iter().map(|step| step.duration_s).sum();
                 assert!((driven_s - route.duration_s).abs() < 1e-6, "{context}");
                 assert_eq!(*route.node_ids.last().unwrap(), to, "{context}");
-                assert_makes_no_banned_turn(&graph, &route, &context);
+                if let [_, junctions @ .., _] = route.node_ids.as_slice() {
+                    assert_makes_no_banned_turn(&graph, &route, junctions, &context);
+                }
             }
         }
     }
+}
+
+fn points_along_roads(graph: &Graph, profile: &SpeedProfile) -> Vec<RoadPoint> {
+    graph
+        .edges
+        .iter()
+        .filter(|edge| !edge.runs_against_way)
+        .flat_map(|edge| {
+            let start = graph.nodes[edge.from.0 as usize].coord;
+            let bend = edge.geometry[0];
+            let before_bend = Coord::new(
+                start.lat + 0.4 * (bend.lat - start.lat),
+                start.lon + 0.4 * (bend.lon - start.lon),
+            );
+            [before_bend, bend]
+        })
+        .map(|coord| graph.snap_within_coverage("point", coord, profile).unwrap())
+        .collect()
+}
+
+fn with_a_node_at_each_point(graph: &Graph, source: &RoadPoint, target: &RoadPoint) -> Graph {
+    let source_node = NodeId(graph.num_nodes() as u32);
+    let target_node = NodeId(source_node.0 + 1);
+    let mut nodes = graph.nodes.clone();
+    nodes.extend([node(source_node.0), node(target_node.0)]);
+    let mut edges = graph.edges.clone();
+    edges.extend(source.departing_edges().into_iter().map(|edge| Edge {
+        from: source_node,
+        ..edge
+    }));
+    edges.extend(target.arriving_edges().into_iter().map(|edge| Edge {
+        to: target_node,
+        ..edge
+    }));
+    edges.extend(source.direct_edge_to(target).map(|edge| Edge {
+        from: source_node,
+        to: target_node,
+        ..edge
+    }));
+    let mut with_nodes = Graph::build(nodes, edges);
+    with_nodes.restrictions = graph.restrictions.clone();
+    with_nodes
+}
+
+#[test]
+fn every_search_between_points_along_roads_matches_a_graph_with_nodes_at_those_points() {
+    let profile = SpeedProfile::car();
+    let mut random = SplitMix64 { state: 2 };
+    let mut routes_found = 0;
+    for graph_number in 0..60 {
+        let graph = random_graph_with_turn_bans(&mut random);
+        let hierarchy = ContractionHierarchy::build(&graph, &profile);
+        let points = points_along_roads(&graph, &profile);
+        let matrix = od_matrix(&graph, &points, &points, &profile);
+
+        for (from, source) in points.iter().enumerate() {
+            for (to, target) in points.iter().enumerate() {
+                let context = format!("graph {graph_number}, point {from} -> {to}");
+                let with_nodes = with_a_node_at_each_point(&graph, source, target);
+                let source_node = NodeId(graph.num_nodes() as u32);
+                let target_node = NodeId(source_node.0 + 1);
+                let expected = dijkstra(&with_nodes, source_node, target_node, &profile).ok();
+
+                let over_junctions =
+                    dijkstra(&graph, source.clone(), target.clone(), &profile).ok();
+                let over_shortcuts = hierarchy.query(source.clone(), target.clone());
+                let matrix_seconds = matrix
+                    .iter()
+                    .find(|entry| entry.origin_index == from && entry.destination_index == to)
+                    .map(|entry| entry.cost);
+                assert_eq!(over_junctions.is_some(), expected.is_some(), "{context}");
+                assert_eq!(over_shortcuts.is_some(), expected.is_some(), "{context}");
+                assert_eq!(matrix_seconds.is_some(), expected.is_some(), "{context}");
+                let Some(expected) = expected else {
+                    continue;
+                };
+
+                routes_found += 1;
+                assert!(
+                    (matrix_seconds.unwrap() - expected.duration_s).abs() < 1e-6,
+                    "{context}"
+                );
+                for route in [over_junctions.unwrap(), over_shortcuts.unwrap()] {
+                    assert!(
+                        (route.duration_s - expected.duration_s).abs() < 1e-6,
+                        "{context}: {} but {} with nodes",
+                        route.duration_s,
+                        expected.duration_s
+                    );
+                    let driven_s: f64 = route.steps.iter().map(|step| step.duration_s).sum();
+                    assert!((driven_s - route.duration_s).abs() < 1e-6, "{context}");
+                    let drawn_ends = [route.geometry[0], *route.geometry.last().unwrap()];
+                    let expected_ends = [source, target].map(|point| graph.road_point_coord(point));
+                    assert_eq!(drawn_ends, expected_ends, "{context}");
+                    assert_makes_no_banned_turn(&graph, &route, &route.node_ids, &context);
+                }
+            }
+        }
+    }
+    assert!(routes_found > 1000, "{routes_found}");
 }

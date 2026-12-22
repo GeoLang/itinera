@@ -10,6 +10,7 @@ mod isochrone;
 mod maneuver;
 pub mod network_analysis;
 mod route;
+mod search_end;
 pub mod vrp;
 
 pub use astar::astar;

@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased] - 2026-12-21
+
+- Routes, isochrones, the OD matrix and closest facility start and end at the closest point
+  along a road open to the profile, where they used to start and end at an intersection.
+  Snap distances are to that point. `/network/od-matrix` no longer returns `origin_node` and
+  `destination_node`, `/network/closest-facility` no longer returns `demand_node` and
+  `facility_node`, and `reachable_nodes` is 0 when no intersection is in reach.
+  `Graph::snap_within_coverage` returns a `RoadPoint`. Saved files stay valid.
+
 ## [Unreleased] - 2026-12-17
 
 ### Fixed

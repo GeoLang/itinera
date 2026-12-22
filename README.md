@@ -15,7 +15,7 @@ The routing crates have no C dependencies. The server's JWT stack pulls in `aws-
 - **Dijkstra and A\***: A\* uses a haversine heuristic.
 - **Contraction hierarchies**: bidirectional query over a hierarchy prebuilt with `itinera preprocess`, unpacked to a full path with turn-by-turn steps.
 - **Turn restrictions**: no-turn and only-turn relations from OSM and their `except` tag, enforced by Dijkstra, A\* and the hierarchy. Pedestrians ignore them.
-- **Isochrones**: concave hull around the nodes reachable within a time budget.
+- **Isochrones**: concave hull around the start and the nodes reachable within a time budget.
 - **OSM import**: XML and PBF into a compressed sparse row graph with a reverse index, saved with postcard.
 - **Profiles**: car, bicycle, pedestrian and truck speed tables, see [Routing Profiles](#routing-profiles).
 - **Turn-by-turn**: maneuvers from the bearing change at each node.
@@ -119,7 +119,7 @@ The full request and response shapes are in [docs/openapi.yaml](docs/openapi.yam
 
 **Authentication:** with `ITINERA_JWT_SECRET` set, every endpoint except `/health`, `/healthz`, `/readyz` and `/metrics` needs an `Authorization: Bearer` header holding an HS256 JWT signed with that secret, carrying `sub`, `exp` and `role` claims. With the variable unset the server answers every request. `docker-compose.yml` sets it to `change-me-in-production`.
 
-**Network analysis:** points are given as `{"lat": ..., "lon": ...}` and snap to the nearest graph node with a road open to the profile. `/network/od-matrix` takes `origins` and `destinations`, `/network/closest-facility` takes `demand_points` and `facilities`, both capped at 100 points per list and 2500 pairs per request. `/network/betweenness` takes `sample_size` (1 to 1000, default 64). `/network/components` and `/network/betweenness` return the `top_k` largest results (default 20). Costs are travel times in seconds under the requested `profile`.
+**Network analysis:** points are given as `{"lat": ..., "lon": ...}` and snap to the closest point along a road open to the profile. `/network/od-matrix` takes `origins` and `destinations`, `/network/closest-facility` takes `demand_points` and `facilities`, both capped at 100 points per list and 2500 pairs per request. `/network/betweenness` takes `sample_size` (1 to 1000, default 64). `/network/components` and `/network/betweenness` return the `top_k` largest results (default 20). Costs are travel times in seconds under the requested `profile`.
 
 ```bash
 curl -X POST http://localhost:5000/network/od-matrix \
@@ -151,7 +151,7 @@ curl -X POST http://localhost:5000/match \
 }
 ```
 
-A route starts and ends at the nearest intersection or road end with a road open to the profile. The snap distances are how far that is from the points asked for.
+A route starts and ends at the closest point along a road open to the profile. The snap distances are how far that is from the points asked for.
 
 ## Performance
 

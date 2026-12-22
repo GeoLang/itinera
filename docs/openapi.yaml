@@ -72,7 +72,7 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: No route between the two nodes
+          description: No route between the two points
           content:
             application/json:
               schema:
@@ -155,10 +155,10 @@ paths:
                     type: integer
                   snap_distance_m:
                     type: number
-                    description: Meters from the query point to the node the isochrone starts at
+                    description: Meters from the query point to the point on the road the isochrone starts at
                   boundary:
                     type: array
-                    description: Concave hull of the reachable nodes, as an open ring
+                    description: Concave hull of the start and the reachable nodes, as an open ring
                     items:
                       $ref: '#/components/schemas/LatLonPair'
         '400':
@@ -381,7 +381,7 @@ paths:
       summary: Origin-destination matrix
       description: >-
         Travel time between every origin and destination pair. Unreachable pairs
-        are omitted. Points snap to the nearest graph node with a road open to the profile.
+        are omitted. Points snap to the closest point along a road open to the profile.
       requestBody:
         required: true
         content:
@@ -423,10 +423,6 @@ paths:
                         destination_index:
                           type: integer
                           description: Index into the request `destinations` array
-                        origin_node:
-                          type: integer
-                        destination_node:
-                          type: integer
                         duration_s:
                           type: number
         '400':
@@ -485,10 +481,6 @@ paths:
                         facility_index:
                           type: integer
                           description: Index into the request `facilities` array
-                        demand_node:
-                          type: integer
-                        facility_node:
-                          type: integer
                         duration_s:
                           type: number
                   unreachable:
@@ -722,10 +714,10 @@ components:
           description: Total travel time in seconds
         from_snap_distance_m:
           type: number
-          description: Meters from the `from` point to the node the route starts at
+          description: Meters from the `from` point to the point on the road the route starts at
         to_snap_distance_m:
           type: number
-          description: Meters from the `to` point to the node the route ends at
+          description: Meters from the `to` point to the point on the road the route ends at
         geometry:
           type: array
           items:

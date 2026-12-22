@@ -1,4 +1,4 @@
-use itinera_graph::{Graph, NodeId, SpeedProfile};
+use itinera_graph::{Graph, RoadPoint, SpeedProfile};
 
 use crate::astar::astar_search;
 use crate::error::RoutingError;
@@ -10,17 +10,17 @@ use crate::route::Route;
 /// to compute edge weights (travel time).
 pub fn dijkstra(
     graph: &Graph,
-    source: NodeId,
-    target: NodeId,
+    source: impl Into<RoadPoint>,
+    target: impl Into<RoadPoint>,
     profile: &SpeedProfile,
 ) -> Result<Route, RoutingError> {
-    astar_search(graph, source, target, profile, |_, _| 0.0)
+    astar_search(graph, &source.into(), &target.into(), profile, |_, _| 0.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use itinera_graph::{Coord, Edge, Node, TravelModes};
+    use itinera_graph::{Coord, Edge, Node, NodeId, TravelModes};
 
     fn test_graph() -> Graph {
         // Simple 4-node graph:

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use itinera_graph::{Coord, Edge, Graph, NodeId, SpeedProfile};
+use itinera_graph::{Coord, Edge, Graph, RoadPoint, SpeedProfile};
 
 use crate::maneuver::detect_maneuver;
 
@@ -59,20 +59,29 @@ pub enum ForkDirection {
 
 pub fn route_from_edges(
     graph: &Graph,
-    source: NodeId,
+    source: &RoadPoint,
+    target: &RoadPoint,
     edges: &[&Edge],
     profile: &SpeedProfile,
     duration_s: f64,
 ) -> Route {
-    let mut node_ids = vec![source.0];
-    let mut geometry = vec![graph.nodes[source.0 as usize].coord];
+    let mut node_ids = Vec::new();
+    let mut geometry = Vec::new();
+    if let RoadPoint::Junction(node) = source {
+        node_ids.push(node.0);
+        geometry.push(graph.road_point_coord(source));
+    }
+    let ends_at_a_junction = matches!(target, RoadPoint::Junction(_));
     let mut steps = Vec::new();
     let mut total_distance = 0.0;
 
     for (index, &edge) in edges.iter().enumerate() {
-        node_ids.push(edge.to.0);
         geometry.extend_from_slice(&edge.geometry);
-        geometry.push(graph.nodes[edge.to.0 as usize].coord);
+        let is_last = index + 1 == edges.len();
+        if !is_last || ends_at_a_junction {
+            node_ids.push(edge.to.0);
+            geometry.push(graph.nodes[edge.to.0 as usize].coord);
+        }
         total_distance += edge.distance_m;
 
         let maneuver = if index == 0 {

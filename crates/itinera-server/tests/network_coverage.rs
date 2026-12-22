@@ -129,7 +129,8 @@ async fn route_accepts_points_inside_the_coverage() {
     let (status, body) = get(square(), "/route?from=48.0002,2.0001&to=48.0098,2.0001").await;
 
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["distance_m"].as_f64().unwrap(), 1000.0);
+    // both points are 0.0002 degrees inside a 0.01 degree road of 1000 m
+    assert!((body["distance_m"].as_f64().unwrap() - 960.0).abs() < 0.01);
 }
 
 #[tokio::test]
@@ -163,7 +164,8 @@ async fn route_accepts_a_point_past_the_nodes_but_within_one_edge_of_them() {
     let (status, body) = get(square(), "/route?from=48.015,2.002&to=48.00,2.00").await;
 
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["distance_m"].as_f64().unwrap(), 1000.0);
+    // a fifth of the northern road, then the whole western one
+    assert!((body["distance_m"].as_f64().unwrap() - 1200.0).abs() < 0.01);
 }
 
 #[tokio::test]
@@ -260,8 +262,8 @@ async fn od_matrix_accepts_points_inside_the_coverage() {
     assert_eq!(status, StatusCode::OK);
     let entries = body["entries"].as_array().unwrap();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0]["origin_node"], 0);
-    assert_eq!(entries[0]["destination_node"], 1);
+    // 960 m at 50 km/h
+    assert!((entries[0]["duration_s"].as_f64().unwrap() - 69.12).abs() < 0.001);
 }
 
 #[tokio::test]

@@ -4,7 +4,9 @@ use itinera_core::{
     ContractionHierarchy, DEFAULT_CONCAVITY, Route, StepManeuver, astar, dijkstra, isochrone,
     route_from_edges,
 };
-use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes, TurnRestriction};
+use itinera_graph::{
+    Coord, Edge, Graph, Node, NodeId, RoadPoint, SpeedProfile, TravelModes, TurnRestriction,
+};
 use itinera_osm::OsmImporter;
 
 /// Build a grid graph for testing:
@@ -205,7 +207,14 @@ fn edges_along<'graph>(graph: &'graph Graph, path: &[u32]) -> Vec<&'graph Edge> 
 fn test_route_keeps_the_last_turn_and_appends_a_zero_length_arrive_step() {
     let g = grid_3x3();
     let profile = SpeedProfile::car();
-    let route = route_from_edges(&g, NodeId(0), &edges_along(&g, &[0, 1, 4]), &profile, 120.0);
+    let route = route_from_edges(
+        &g,
+        &NodeId(0).into(),
+        &NodeId(4).into(),
+        &edges_along(&g, &[0, 1, 4]),
+        &profile,
+        120.0,
+    );
 
     assert_eq!(route.steps.len(), 3);
     assert!(matches!(route.steps[0].maneuver, StepManeuver::Depart));
@@ -221,7 +230,14 @@ fn test_route_keeps_the_last_turn_and_appends_a_zero_length_arrive_step() {
 fn test_one_edge_route_departs_then_arrives_on_the_same_road() {
     let g = linear_5();
     let profile = SpeedProfile::car();
-    let route = route_from_edges(&g, NodeId(0), &edges_along(&g, &[0, 1]), &profile, 30.0);
+    let route = route_from_edges(
+        &g,
+        &NodeId(0).into(),
+        &NodeId(1).into(),
+        &edges_along(&g, &[0, 1]),
+        &profile,
+        30.0,
+    );
 
     assert_eq!(route.steps.len(), 2);
     assert!(matches!(route.steps[0].maneuver, StepManeuver::Depart));
@@ -233,7 +249,7 @@ fn test_one_edge_route_departs_then_arrives_on_the_same_road() {
 fn test_same_node_route_has_no_steps() {
     let g = grid_3x3();
     let profile = SpeedProfile::car();
-    let route = route_from_edges(&g, NodeId(4), &[], &profile, 0.0);
+    let route = route_from_edges(&g, &NodeId(4).into(), &NodeId(4).into(), &[], &profile, 0.0);
 
     assert!(route.steps.is_empty());
 }
@@ -585,12 +601,17 @@ fn test_edge_weight_zero_speed() {
     assert_eq!(weight, f64::INFINITY);
 }
 
-fn route_with_each_algorithm(graph: &Graph, from: NodeId, to: NodeId) -> [Route; 3] {
+fn route_with_each_algorithm(
+    graph: &Graph,
+    from: impl Into<RoadPoint>,
+    to: impl Into<RoadPoint>,
+) -> [Route; 3] {
+    let (from, to) = (from.into(), to.into());
     let profile = SpeedProfile::car();
     let hierarchy = ContractionHierarchy::build(graph, &profile);
     [
-        dijkstra(graph, from, to, &profile).unwrap(),
-        astar(graph, from, to, &profile).unwrap(),
+        dijkstra(graph, from.clone(), to.clone(), &profile).unwrap(),
+        astar(graph, from.clone(), to.clone(), &profile).unwrap(),
         hierarchy.query(from, to).unwrap(),
     ]
 }
@@ -847,4 +868,214 @@ fn a_hierarchy_matches_only_the_graph_it_was_built_from() {
     assert!(!hierarchy.was_built_from(&other_turns));
 
     assert!(!hierarchy.was_built_from(&linear_5()));
+}
+
+fn snapped(graph: &Graph, lat: f64, lon: f64) -> RoadPoint {
+    graph
+        .snap_within_coverage("point", Coord::new(lat, lon), &SpeedProfile::car())
+        .unwrap()
+}
+
+fn assert_coords_match(actual: &[Coord], expected: &[Coord]) {
+    assert_eq!(actual.len(), expected.len(), "{actual:?}");
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert!(
+            actual.distance_to(*expected) < 0.5,
+            "{actual:?} {expected:?}"
+        );
+    }
+}
+
+fn maneuvers(route: &Route) -> Vec<String> {
+    route
+        .steps
+        .iter()
+        .map(|step| format!("{:?}", step.maneuver))
+        .collect()
+}
+
+#[test]
+fn a_route_starts_and_ends_part_way_along_its_first_and_last_roads() {
+    let graph = imported(BENT_ROADS);
+    let along_the_road = [
+        Coord::new(47.995, 2.005),
+        Coord::new(47.99, 2.01),
+        Coord::new(48.00, 2.01),
+        Coord::new(48.00, 2.02),
+        Coord::new(48.01, 2.02),
+        Coord::new(48.005, 2.025),
+    ];
+    let source = snapped(&graph, 47.995, 2.005);
+    let target = snapped(&graph, 48.005, 2.025);
+
+    for route in route_with_each_algorithm(&graph, source, target) {
+        assert_coords_match(&route.geometry, &along_the_road);
+        assert_eq!(route.node_ids.len(), 2);
+        let drawn_length: f64 = route
+            .geometry
+            .windows(2)
+            .map(|ends| ends[0].distance_to(ends[1]))
+            .sum();
+        assert!((drawn_length - route.distance_m).abs() < 0.01);
+        assert_eq!(
+            maneuvers(&route),
+            ["Depart", "TurnRight", "TurnLeft", "Arrive"]
+        );
+        let step_lengths: f64 = route.steps.iter().map(|step| step.distance_m).sum();
+        assert!((step_lengths - route.distance_m).abs() < 1e-6);
+    }
+}
+
+// a square block, 0 and 1 joined by a one-way road on its south side
+const ONE_WAY_BLOCK: &str = r#"<osm version="0.6">
+  <node id="1" lat="0.00" lon="0.00"/>
+  <node id="2" lat="0.00" lon="0.01"/>
+  <node id="3" lat="0.01" lon="0.01"/>
+  <node id="4" lat="0.01" lon="0.00"/>
+  <way id="100">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <tag k="highway" v="tertiary"/>
+    <tag k="oneway" v="yes"/>
+  </way>
+  <way id="101">
+    <nd ref="2"/>
+    <nd ref="3"/>
+    <nd ref="4"/>
+    <nd ref="1"/>
+    <tag k="highway" v="tertiary"/>
+  </way>
+</osm>"#;
+
+#[test]
+fn a_target_behind_the_start_on_a_one_way_road_is_reached_around_the_block() {
+    let graph = imported(ONE_WAY_BLOCK);
+    let west = snapped(&graph, -0.001, 0.003);
+    let east = snapped(&graph, -0.001, 0.007);
+
+    for route in route_with_each_algorithm(&graph, west.clone(), east.clone()) {
+        assert_coords_match(
+            &route.geometry,
+            &[Coord::new(0.0, 0.003), Coord::new(0.0, 0.007)],
+        );
+        assert_eq!(maneuvers(&route), ["Depart", "Arrive"]);
+    }
+    for route in route_with_each_algorithm(&graph, east, west) {
+        assert_coords_match(
+            &route.geometry,
+            &[
+                Coord::new(0.0, 0.007),
+                Coord::new(0.0, 0.01),
+                Coord::new(0.01, 0.01),
+                Coord::new(0.01, 0.0),
+                Coord::new(0.0, 0.0),
+                Coord::new(0.0, 0.003),
+            ],
+        );
+    }
+}
+
+#[test]
+fn turn_bans_apply_between_a_partial_road_and_the_next_road() {
+    // a ladder: 0-1-2 along the bottom, 3-4-5 along the top, rungs 0-3, 1-4 and 2-5
+    let node = |id: u32, lat: f64, lon: f64| Node {
+        id: NodeId(id),
+        coord: Coord::new(lat, lon),
+        osm_id: i64::from(id) + 1,
+    };
+    let nodes = vec![
+        node(0, 0.00, 0.00),
+        node(1, 0.00, 0.01),
+        node(2, 0.00, 0.02),
+        node(3, 0.01, 0.00),
+        node(4, 0.01, 0.01),
+        node(5, 0.01, 0.02),
+    ];
+    let edges = [
+        (0, 1, 1),
+        (1, 2, 2),
+        (3, 4, 3),
+        (4, 5, 4),
+        (0, 3, 5),
+        (1, 4, 6),
+        (2, 5, 7),
+    ]
+    .into_iter()
+    .flat_map(|(from, to, way_id)| [(from, to, way_id, false), (to, from, way_id, true)])
+    .map(|(from, to, way_id, runs_against_way)| Edge {
+        from: NodeId(from),
+        to: NodeId(to),
+        distance_m: nodes[from as usize]
+            .coord
+            .distance_to(nodes[to as usize].coord),
+        duration_s: 0.0,
+        way_id,
+        road_class: 5,
+        oneway: false,
+        runs_against_way,
+        open_to: TravelModes::ALL,
+        name: None,
+        geometry: Vec::new(),
+    })
+    .collect();
+    let mut graph = Graph::build(nodes, edges);
+    let source = snapped(&graph, -0.001, 0.008);
+    let target = snapped(&graph, -0.001, 0.012);
+    for route in route_with_each_algorithm(&graph, source.clone(), target.clone()) {
+        assert_eq!(route.node_ids, [1]);
+    }
+
+    graph.add_restriction(TurnRestriction {
+        via_node: NodeId(1),
+        from_way: 1,
+        to_way: 2,
+        restriction_type: itinera_graph::turn::RestrictionType::No,
+        is_straight_on: false,
+        applies_to: TravelModes::ALL,
+    });
+
+    // way 6 to way 2 is still allowed, so the route turns around at node 4
+    for route in route_with_each_algorithm(&graph, source.clone(), target.clone()) {
+        assert_eq!(route.node_ids, [1, 4, 1]);
+    }
+
+    graph.add_restriction(TurnRestriction {
+        via_node: NodeId(1),
+        from_way: 6,
+        to_way: 2,
+        restriction_type: itinera_graph::turn::RestrictionType::No,
+        is_straight_on: false,
+        applies_to: TravelModes::ALL,
+    });
+
+    for route in route_with_each_algorithm(&graph, source, target) {
+        assert_eq!(route.node_ids, [1, 4, 5, 2]);
+    }
+}
+
+#[test]
+fn an_isochrone_from_the_middle_of_a_road_has_partial_travel_times_and_covers_its_start() {
+    let graph = imported(ONE_WAY_BLOCK);
+    let profile = SpeedProfile::car();
+    let source = snapped(&graph, -0.001, 0.007);
+    let start = graph.road_point_coord(&source);
+    let corner = graph.nearest_node(Coord::new(0.0, 0.01)).unwrap();
+    // tertiary roads are 50 km/h
+    let seconds_to_corner = start.distance_to(Coord::new(0.0, 0.01)) * 3.6 / 50.0;
+
+    let reached = isochrone(
+        &graph,
+        source.clone(),
+        seconds_to_corner + 1.0,
+        &profile,
+        2.0,
+    );
+    assert_eq!(reached.nodes.len(), 1);
+    assert_eq!(reached.nodes[0].0, corner);
+    assert!((reached.nodes[0].1 - seconds_to_corner).abs() < 1e-6);
+    assert!(reached.boundary.contains(&start));
+
+    let too_short = isochrone(&graph, source, seconds_to_corner - 1.0, &profile, 2.0);
+    assert!(too_short.nodes.is_empty());
+    assert_eq!(too_short.boundary, [start]);
 }

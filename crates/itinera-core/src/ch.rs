@@ -2,11 +2,12 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use itinera_graph::{
-    DirectedWay, Edge, Graph, NodeId, SavedFile, SavedFileError, SpeedProfile, TravelMode,
-    TravelModes,
+    DirectedWay, Edge, Graph, NodeId, RoadPoint, SavedFile, SavedFileError, SpeedProfile,
+    TravelMode, TravelModes,
 };
 
 use crate::route::{Route, route_from_edges};
+use crate::search_end::{SearchEnd, cheapest_partial_edge, search_goals, search_starts};
 
 const CH_FILE: SavedFile = SavedFile {
     magic: "itinera-ch-v5",
@@ -106,6 +107,22 @@ fn node_levels(node_count: usize, contraction_order: &[usize]) -> Vec<usize> {
         levels[node_idx] = level;
     }
     levels
+}
+
+fn heap_from(ends: &[SearchEnd], dist: &mut [HashMap<DirectedWay, f64>]) -> BinaryHeap<CHState> {
+    for end in ends {
+        let cost = dist[end.node.0 as usize]
+            .entry(end.way)
+            .or_insert(f64::INFINITY);
+        *cost = cost.min(end.cost);
+    }
+    ends.iter()
+        .map(|end| CHState {
+            cost: end.cost,
+            node: end.node,
+            way: end.way,
+        })
+        .collect()
 }
 
 impl ContractionHierarchy {
@@ -309,52 +326,31 @@ impl ContractionHierarchy {
     }
 
     /// Query shortest path using bidirectional CH search.
-    pub fn query(&self, source: NodeId, target: NodeId) -> Option<Route> {
+    pub fn query(
+        &self,
+        source: impl Into<RoadPoint>,
+        target: impl Into<RoadPoint>,
+    ) -> Option<Route> {
+        let (source, target) = (source.into(), target.into());
         let n = self.graph.num_nodes();
-        let src_idx = source.0 as usize;
-        let tgt_idx = target.0 as usize;
-
-        if src_idx >= n || tgt_idx >= n {
-            return None;
-        }
-
-        if source == target {
-            return Some(route_from_edges(
-                &self.graph,
-                source,
-                &[],
-                &self.profile,
-                0.0,
-            ));
-        }
-
         let mode = self.profile.mode;
+        let starts = search_starts(&self.graph, &source, &self.profile);
+        let goals = search_goals(&self.graph, &target, &self.profile);
 
         let mut fwd_dist: Vec<HashMap<DirectedWay, f64>> = vec![HashMap::new(); n];
         let mut fwd_prev: Vec<HashMap<DirectedWay, (usize, DirectedWay)>> = vec![HashMap::new(); n];
         let mut fwd_settled: Vec<HashSet<DirectedWay>> = vec![HashSet::new(); n];
-        fwd_dist[src_idx].insert(DirectedWay::NONE, 0.0);
+        let mut fwd_heap = heap_from(&starts, &mut fwd_dist);
 
         let mut bwd_dist: Vec<HashMap<DirectedWay, f64>> = vec![HashMap::new(); n];
         let mut bwd_prev: Vec<HashMap<DirectedWay, (usize, DirectedWay)>> = vec![HashMap::new(); n];
         let mut bwd_settled: Vec<HashSet<DirectedWay>> = vec![HashSet::new(); n];
-        bwd_dist[tgt_idx].insert(DirectedWay::NONE, 0.0);
+        let mut bwd_heap = heap_from(&goals, &mut bwd_dist);
 
-        let mut fwd_heap = BinaryHeap::new();
-        let mut bwd_heap = BinaryHeap::new();
-
-        fwd_heap.push(CHState {
-            cost: 0.0,
-            node: source,
-            way: DirectedWay::NONE,
+        let direct_edge = source.direct_edge_to(&target);
+        let mut best_cost = direct_edge.as_ref().map_or(f64::INFINITY, |edge| {
+            self.graph.edge_weight(edge, &self.profile)
         });
-        bwd_heap.push(CHState {
-            cost: 0.0,
-            node: target,
-            way: DirectedWay::NONE,
-        });
-
-        let mut best_cost = f64::INFINITY;
         let mut meeting: Option<(NodeId, DirectedWay, DirectedWay)> = None;
 
         loop {
@@ -489,35 +485,37 @@ impl ContractionHierarchy {
             }
         }
 
-        let (meet, meet_fwd_way, meet_bwd_way) = meeting?;
-
-        let mut packed_edges = Vec::new();
-
-        let (mut current, mut way) = (meet, meet_fwd_way);
-        while current != source {
-            let (edge_idx, previous_way) = fwd_prev[current.0 as usize][&way];
-            packed_edges.push(edge_idx);
-            current = self.graph.edges[edge_idx].from;
-            way = previous_way;
-        }
-        packed_edges.reverse();
-
-        let (mut current, mut way) = (meet, meet_bwd_way);
-        while current != target {
-            let (edge_idx, next_way) = bwd_prev[current.0 as usize][&way];
-            packed_edges.push(edge_idx);
-            current = self.graph.edges[edge_idx].to;
-            way = next_way;
-        }
-
         let mut edges = Vec::new();
-        for edge_idx in packed_edges {
-            self.unpack_edge(edge_idx, &mut edges);
+        if let Some((meet, meet_fwd_way, meet_bwd_way)) = meeting {
+            let mut packed_edges = Vec::new();
+
+            let (mut current, mut way) = (meet, meet_fwd_way);
+            while let Some(&(edge_idx, previous_way)) = fwd_prev[current.0 as usize].get(&way) {
+                packed_edges.push(edge_idx);
+                current = self.graph.edges[edge_idx].from;
+                way = previous_way;
+            }
+            packed_edges.reverse();
+            edges.extend(cheapest_partial_edge(&starts, current, way));
+
+            let (mut current, mut way) = (meet, meet_bwd_way);
+            while let Some(&(edge_idx, next_way)) = bwd_prev[current.0 as usize].get(&way) {
+                packed_edges.push(edge_idx);
+                current = self.graph.edges[edge_idx].to;
+                way = next_way;
+            }
+            for edge_idx in packed_edges {
+                self.unpack_edge(edge_idx, &mut edges);
+            }
+            edges.extend(cheapest_partial_edge(&goals, current, way));
+        } else {
+            edges.push(direct_edge.as_ref()?);
         }
 
         Some(route_from_edges(
             &self.graph,
-            source,
+            &source,
+            &target,
             &edges,
             &self.profile,
             best_cost,
