@@ -18,7 +18,7 @@ The routing crates have no C dependencies. The server's JWT stack pulls in `aws-
 - **Isochrones**: concave hull around the start and the nodes reachable within a time budget.
 - **OSM import**: XML and PBF into a compressed sparse row graph with a reverse index, saved with postcard.
 - **Profiles**: car, bicycle, pedestrian and truck speed tables, see [Routing Profiles](#routing-profiles).
-- **Turn-by-turn**: maneuvers from the bearing change at each node.
+- **Turn-by-turn**: one step for each stretch of road, with its start and the maneuver there.
 - **Map matching**: HMM snapping of GPS traces onto the loaded graph.
 - **Network analysis**: connected components, OD matrix, closest facility, approximate betweenness centrality.
 - **Public transit**: trips by bus, tram, subway, train and ferry from GTFS feeds, with walking over the road graph.
@@ -164,9 +164,9 @@ curl -X POST http://localhost:5000/match \
   "to_snap_distance_m": 12.4,
   "geometry": [[48.8566, 2.3522], [48.8606, 2.3376], [48.8738, 2.2950]],
   "steps": [
-    {"distance_m": 1200, "duration_s": 72, "name": "Rue de Rivoli", "maneuver": "Depart"},
-    {"distance_m": 3500, "duration_s": 210, "name": "Champs-Élysées", "maneuver": "TurnRight"},
-    {"distance_m": 0, "duration_s": 0, "name": "Champs-Élysées", "maneuver": "Arrive"}
+    {"location": [48.8566, 2.3522], "distance_m": 1200, "duration_s": 72, "name": "Rue de Rivoli", "maneuver": "Depart"},
+    {"location": [48.8606, 2.3376], "distance_m": 3500, "duration_s": 210, "name": "Champs-Élysées", "maneuver": "TurnRight"},
+    {"location": [48.8738, 2.2950], "distance_m": 0, "duration_s": 0, "name": "Champs-Élysées", "maneuver": "Arrive"}
   ]
 }
 ```
@@ -227,6 +227,8 @@ An isochrone that starts in a car park begins at the closest road open to cars, 
 | 45° to 135° | Turn |
 | 135° to 170° | Sharp turn |
 | > 170° | U-turn |
+
+A step covers a whole stretch of one road, and its `location` is where it starts. Going straight on or turning slightly starts no new step while the road name stays the same. On a road without a name, a slight turn starts one unless the OSM way is the same too.
 
 ## Development
 

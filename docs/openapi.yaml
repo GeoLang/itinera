@@ -857,6 +857,9 @@ components:
     RouteStep:
       type: object
       properties:
+        location:
+          $ref: '#/components/schemas/LatLonPair'
+          description: Where the step starts, on the road
         distance_m:
           type: number
         duration_s:

@@ -838,8 +838,8 @@ mod tests {
         let route = ch.query(NodeId(0), NodeId(3)).unwrap();
 
         assert!((route.distance_m - 1500.0).abs() < 1e-6);
-        assert!(!route.steps.is_empty());
-        assert_eq!(route.steps.len(), route.node_ids.len());
+        assert_eq!(route.steps.len(), 2);
+        assert!((route.steps[0].distance_m - 1500.0).abs() < 1e-6);
 
         let ped = SpeedProfile::pedestrian();
         let ch_ped = ContractionHierarchy::build(&g, &ped);

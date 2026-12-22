@@ -107,6 +107,7 @@ struct RouteResponse {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct StepResponse {
+    location: [f64; 2],
     distance_m: f64,
     duration_s: f64,
     name: Option<String>,
@@ -116,6 +117,7 @@ pub(crate) struct StepResponse {
 impl From<&RouteStep> for StepResponse {
     fn from(step: &RouteStep) -> Self {
         Self {
+            location: [step.location.lat, step.location.lon],
             distance_m: step.distance_m,
             duration_s: step.duration_s,
             name: step.name.clone(),

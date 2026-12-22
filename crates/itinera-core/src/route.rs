@@ -22,6 +22,7 @@ pub struct Route {
 /// A single step in turn-by-turn navigation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RouteStep {
+    pub location: Coord,
     /// Distance of this step in meters.
     pub distance_m: f64,
     /// Duration of this step in seconds.
@@ -57,6 +58,16 @@ pub enum ForkDirection {
     Right,
 }
 
+fn stays_on_the_road(previous: &Edge, next: &Edge, maneuver: &StepManeuver) -> bool {
+    match maneuver {
+        StepManeuver::Continue => previous.name == next.name,
+        StepManeuver::TurnSlightLeft | StepManeuver::TurnSlightRight => {
+            previous.name == next.name && (next.name.is_some() || previous.way_id == next.way_id)
+        }
+        _ => false,
+    }
+}
+
 pub fn route_from_edges(
     graph: &Graph,
     source: &RoadPoint,
@@ -72,7 +83,7 @@ pub fn route_from_edges(
         geometry.push(graph.road_point_coord(source));
     }
     let ends_at_a_junction = matches!(target, RoadPoint::Junction(_));
-    let mut steps = Vec::new();
+    let mut steps: Vec<RouteStep> = Vec::new();
     let mut total_distance = 0.0;
 
     for (index, &edge) in edges.iter().enumerate() {
@@ -84,14 +95,25 @@ pub fn route_from_edges(
         }
         total_distance += edge.distance_m;
 
-        let maneuver = if index == 0 {
-            StepManeuver::Depart
+        let edge_duration_s = graph.edge_weight(edge, profile);
+        let (location, maneuver) = if index == 0 {
+            (graph.road_point_coord(source), StepManeuver::Depart)
         } else {
-            detect_maneuver(graph, edges[index - 1], edge)
+            let previous_edge = edges[index - 1];
+            let maneuver = detect_maneuver(graph, previous_edge, edge);
+            if stays_on_the_road(previous_edge, edge, &maneuver)
+                && let Some(step) = steps.last_mut()
+            {
+                step.distance_m += edge.distance_m;
+                step.duration_s += edge_duration_s;
+                continue;
+            }
+            (graph.nodes[edge.from.0 as usize].coord, maneuver)
         };
         steps.push(RouteStep {
+            location,
             distance_m: edge.distance_m,
-            duration_s: graph.edge_weight(edge, profile),
+            duration_s: edge_duration_s,
             name: edge.name.clone(),
             maneuver,
         });
@@ -99,6 +121,7 @@ pub fn route_from_edges(
 
     if let Some(last_edge_name) = steps.last().map(|step| step.name.clone()) {
         steps.push(RouteStep {
+            location: graph.road_point_coord(target),
             distance_m: 0.0,
             duration_s: 0.0,
             name: last_edge_name,

@@ -141,6 +141,11 @@ async fn every_endpoint_starts_and_ends_at_the_closest_point_on_the_road() {
             assert_eq!(position[0].as_f64().unwrap(), 48.0);
             assert!((position[1].as_f64().unwrap() - longitude).abs() < 1e-9);
         }
+        let steps = route["steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        for (step, position) in steps.iter().zip([&geometry[0], &geometry[2]]) {
+            assert_eq!(&step["location"], position);
+        }
     }
 
     let west = json!({ "lat": 48.001, "lon": 2.0025 });

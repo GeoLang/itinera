@@ -938,6 +938,90 @@ fn a_route_starts_and_ends_part_way_along_its_first_and_last_roads() {
     }
 }
 
+// every junction from 2 to 6 bends the road by 11 degrees, except the right turn at 4
+const NAMED_THEN_UNNAMED_ROADS: &str = r#"<osm version="0.6">
+  <node id="1" lat="0.000" lon="0.000"/>
+  <node id="2" lat="0.000" lon="0.010"/>
+  <node id="3" lat="0.002" lon="0.020"/>
+  <node id="4" lat="0.002" lon="0.030"/>
+  <node id="5" lat="-0.010" lon="0.030"/>
+  <node id="6" lat="-0.020" lon="0.032"/>
+  <node id="7" lat="-0.030" lon="0.032"/>
+  <node id="8" lat="-0.010" lon="0.010"/>
+  <node id="9" lat="-0.010" lon="0.040"/>
+  <way id="100">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <nd ref="3"/>
+    <tag k="highway" v="tertiary"/>
+    <tag k="name" v="Main Street"/>
+  </way>
+  <way id="101">
+    <nd ref="3"/>
+    <nd ref="4"/>
+    <tag k="highway" v="tertiary"/>
+    <tag k="name" v="Main Street"/>
+  </way>
+  <way id="102">
+    <nd ref="4"/>
+    <nd ref="5"/>
+    <nd ref="6"/>
+    <tag k="highway" v="tertiary"/>
+  </way>
+  <way id="103">
+    <nd ref="6"/>
+    <nd ref="7"/>
+    <tag k="highway" v="tertiary"/>
+  </way>
+  <way id="104">
+    <nd ref="2"/>
+    <nd ref="8"/>
+    <tag k="highway" v="tertiary"/>
+  </way>
+  <way id="105">
+    <nd ref="5"/>
+    <nd ref="9"/>
+    <tag k="highway" v="tertiary"/>
+  </way>
+</osm>"#;
+
+#[test]
+fn a_step_covers_one_road_until_a_real_turn_and_has_its_start() {
+    let graph = imported(NAMED_THEN_UNNAMED_ROADS);
+    let start = Coord::new(0.0, 0.005);
+    let source = snapped(&graph, start.lat, start.lon);
+    let target = graph.nearest_node(Coord::new(-0.03, 0.032)).unwrap();
+
+    for route in route_with_each_algorithm(&graph, source, target) {
+        assert_eq!(
+            maneuvers(&route),
+            ["Depart", "TurnRight", "TurnSlightRight", "Arrive"]
+        );
+        let names: Vec<Option<&str>> = route
+            .steps
+            .iter()
+            .map(|step| step.name.as_deref())
+            .collect();
+        assert_eq!(names, [Some("Main Street"), None, None, None]);
+        let locations: Vec<Coord> = route.steps.iter().map(|step| step.location).collect();
+        assert_coords_match(
+            &locations,
+            &[
+                start,
+                Coord::new(0.002, 0.03),
+                Coord::new(-0.02, 0.032),
+                Coord::new(-0.03, 0.032),
+            ],
+        );
+        let main_street_m = start.distance_to(Coord::new(0.0, 0.01))
+            + Coord::new(0.0, 0.01).distance_to(Coord::new(0.002, 0.02))
+            + Coord::new(0.002, 0.02).distance_to(Coord::new(0.002, 0.03));
+        assert!((route.steps[0].distance_m - main_street_m).abs() < 0.01);
+        let step_seconds: f64 = route.steps.iter().map(|step| step.duration_s).sum();
+        assert!((step_seconds - route.duration_s).abs() < 1e-6);
+    }
+}
+
 // a square block, 0 and 1 joined by a one-way road on its south side
 const ONE_WAY_BLOCK: &str = r#"<osm version="0.6">
   <node id="1" lat="0.00" lon="0.00"/>
