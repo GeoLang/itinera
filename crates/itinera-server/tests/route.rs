@@ -2,7 +2,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use itinera_core::ContractionHierarchy;
-use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes};
+use itinera_graph::{
+    Coord, DrivingConditions, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes,
+};
 use itinera_server::{AppState, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -25,6 +27,7 @@ fn straight_road() -> Graph {
             duration_s: 0.0,
             way_id: 1,
             road_class: 5,
+            driving_conditions: DrivingConditions::default(),
             oneway: false,
             runs_against_way: from > to,
             open_to: TravelModes::ALL,

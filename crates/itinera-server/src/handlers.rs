@@ -91,7 +91,7 @@ struct IsochroneQuery {
     max_seconds: f64,
     /// Profile: "car", "bicycle", "pedestrian", "truck" (default: "car")
     profile: Option<String>,
-    /// Boundary concavity: lower hugs the network more closely (default: 2.0)
+    /// Boundary concavity: lower hugs the network more closely (default: 1.0)
     concavity: Option<f64>,
 }
 

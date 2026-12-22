@@ -101,7 +101,7 @@ impl TravelTimeTargets {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use itinera_graph::{Coord, Edge, Node, TravelModes};
+    use itinera_graph::{Coord, DrivingConditions, Edge, Node, TravelModes};
 
     #[test]
     fn targets_past_the_limit_are_left_out() {
@@ -123,6 +123,7 @@ mod tests {
                 duration_s: 0.0,
                 way_id: 1,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: false,
                 runs_against_way: from > to,
                 open_to: TravelModes::ALL,

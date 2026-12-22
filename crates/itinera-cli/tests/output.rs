@@ -1,6 +1,6 @@
 use std::process::{Command, Output};
 
-use itinera_graph::{Coord, Edge, Graph, Node, NodeId, TravelModes};
+use itinera_graph::{Coord, DrivingConditions, Edge, Graph, Node, NodeId, TravelModes};
 
 fn isochrone(graph_file: &[u8]) -> Output {
     let directory = tempfile::tempdir().unwrap();
@@ -32,6 +32,7 @@ fn one_road() -> Graph {
             duration_s: 0.0,
             way_id: 1,
             road_class: 5,
+            driving_conditions: DrivingConditions::default(),
             oneway: false,
             runs_against_way: from > to,
             open_to: TravelModes::ALL,

@@ -1,7 +1,9 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use itinera_graph::{BoundingBox, Coord, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes};
+use itinera_graph::{
+    BoundingBox, Coord, DrivingConditions, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes,
+};
 use itinera_server::{AppState, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -29,6 +31,7 @@ fn bidi(from: u32, to: u32, distance_m: f64, way_id: i64) -> Vec<Edge> {
         duration_s: 0.0,
         way_id,
         road_class: 5,
+        driving_conditions: DrivingConditions::default(),
         oneway: false,
         runs_against_way: false,
         open_to: TravelModes::ALL,

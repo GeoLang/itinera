@@ -65,6 +65,6 @@ pub struct RoadSegment {
     pub name: String,
     pub road_class: String,
     pub geometry: Vec<[f64; 2]>,
-    pub speed_limit_kmh: f64,
+    pub average_speed_kmh: f64,
     pub oneway: bool,
 }

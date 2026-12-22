@@ -6,7 +6,21 @@ use itinera_graph::{BoundingBox, Coord, Graph};
 
 use crate::error::OsmError;
 use crate::parser::{ImportStats, OsmImporter, OsmRestriction, OsmWay};
-use crate::tags::highway_to_road_class;
+use crate::tags::{highway_to_road_class, signal_or_stop_sign};
+
+impl OsmImporter {
+    fn record_signal_or_stop_sign<'tags>(
+        &mut self,
+        node_id: i64,
+        tags: impl Iterator<Item = (&'tags str, &'tags str)>,
+    ) {
+        let tags: Vec<(String, String)> = tags
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        self.signals_and_stop_signs
+            .extend(signal_or_stop_sign(&tags).map(|facing| (node_id, facing)));
+    }
+}
 
 /// Parse an OSM PBF file and build a routing graph.
 pub fn parse_pbf(path: &Path) -> Result<(Graph, ImportStats), OsmError> {
@@ -21,11 +35,13 @@ pub fn parse_pbf(path: &Path) -> Result<(Graph, ImportStats), OsmError> {
                 importer
                     .osm_nodes
                     .insert(node.id(), Coord::new(node.lat(), node.lon()));
+                importer.record_signal_or_stop_sign(node.id(), node.tags());
             }
             Element::DenseNode(node) => {
                 importer
                     .osm_nodes
                     .insert(node.id(), Coord::new(node.lat(), node.lon()));
+                importer.record_signal_or_stop_sign(node.id(), node.tags());
             }
             Element::Way(way) => {
                 let tags: Vec<(String, String)> = way
@@ -210,10 +226,12 @@ mod tests {
         file_block(b"OSMHeader", &header_block)
     }
 
-    fn pbf_node(id: i64, lat: f64, lon: f64) -> Vec<u8> {
+    fn pbf_node(id: i64, lat: f64, lon: f64, keys: &[u64], values: &[u64]) -> Vec<u8> {
         // pbf nodes count in units of 100 nanodegrees
         let units = |degrees: f64| zigzag((degrees * 1e7).round() as i64);
         let mut node = varint_field(1, zigzag(id));
+        node.extend(packed_field(2, keys));
+        node.extend(packed_field(3, values));
         node.extend(varint_field(8, units(lat)));
         node.extend(varint_field(9, units(lon)));
         length_delimited_field(1, &node)
@@ -270,6 +288,7 @@ mod tests {
             "to",
             "except",
             "bicycle",
+            "traffic_signals",
         ];
         let [
             highway,
@@ -281,7 +300,7 @@ mod tests {
             no_left_turn,
         ] = [1, 2, 3, 4, 5, 6, 7];
         let [from, via, to] = [8, 9, 10];
-        let [except, bicycle] = [11, 12];
+        let [except, bicycle, traffic_signals] = [11, 12, 13];
         let [node_member, way_member] = [0, 1];
 
         let string_table: Vec<u8> = strings
@@ -289,10 +308,10 @@ mod tests {
             .flat_map(|string| length_delimited_field(1, string.as_bytes()))
             .collect();
 
-        let mut nodes = pbf_node(1, 48.00, 2.00);
-        nodes.extend(pbf_node(2, 48.01, 2.01));
-        nodes.extend(pbf_node(3, 48.00, 2.02));
-        nodes.extend(pbf_node(4, 48.00, 2.03));
+        let mut nodes = pbf_node(1, 48.00, 2.00, &[], &[]);
+        nodes.extend(pbf_node(2, 48.01, 2.01, &[], &[]));
+        nodes.extend(pbf_node(3, 48.00, 2.02, &[highway], &[traffic_signals]));
+        nodes.extend(pbf_node(4, 48.00, 2.03, &[], &[]));
 
         let mut ways = pbf_way(100, &[highway, oneway], &[primary, minus_one], &[1, 2, 3]);
         ways.extend(pbf_way(101, &[highway], &[primary], &[3, 4]));
@@ -328,6 +347,11 @@ mod tests {
         assert_eq!(bent_road[0].geometry.len(), 1);
         assert!((bent_road[0].geometry[0].lat - 48.01).abs() < 1e-9);
         assert!((bent_road[0].geometry[0].lon - 2.01).abs() < 1e-9);
+
+        for edge in &graph.edges {
+            let signals = u8::from(osm_id(edge.to) == 3);
+            assert_eq!(edge.driving_conditions.signals_and_stop_signs, signals);
+        }
 
         let junction = bent_road[0].from;
         // way 101 starts at the junction, and way 100 is driven against its drawn direction

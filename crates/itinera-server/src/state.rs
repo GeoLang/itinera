@@ -143,7 +143,11 @@ fn road_network_from_graph(graph: &Graph, profile: &SpeedProfile) -> RoadNetwork
     let mut segments = Vec::new();
 
     // osm imports give every road one edge per direction
-    for edge in graph.edges.iter().filter(|edge| !edge.runs_against_way) {
+    for edge in graph
+        .edges
+        .iter()
+        .filter(|edge| !edge.runs_against_way && edge.distance_m > 0.0)
+    {
         let (Some(from), Some(to)) = (graph.node_coord(edge.from), graph.node_coord(edge.to))
         else {
             continue;
@@ -162,7 +166,7 @@ fn road_network_from_graph(graph: &Graph, profile: &SpeedProfile) -> RoadNetwork
                 .unwrap_or_else(|| UNNAMED_ROAD.to_string()),
             road_class: road_class_name(edge.road_class).to_string(),
             geometry,
-            speed_limit_kmh: profile.speed_for_class(edge.road_class),
+            average_speed_kmh: edge.distance_m * 3.6 / profile.seconds_along(edge),
             oneway: edge.oneway,
         });
     }

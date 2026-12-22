@@ -22,7 +22,7 @@ struct ClosestOnEdge {
 }
 
 const GRAPH_FILE: SavedFile = SavedFile {
-    magic: "itinera-graph-v5",
+    magic: "itinera-graph-v6",
     rebuild_command: "itinera import",
 };
 
@@ -447,12 +447,10 @@ impl Graph {
     /// Calculate edge weight (travel time in seconds) given a speed profile.
     #[must_use]
     pub fn edge_weight(&self, edge: &Edge, profile: &SpeedProfile) -> f64 {
-        let speed = profile.speed_for_class(edge.road_class);
-        if speed <= 0.0 || !edge.open_to.contains(profile.mode) {
+        if profile.speed_on(edge) <= 0.0 || !edge.open_to.contains(profile.mode) {
             return f64::INFINITY;
         }
-        // distance_m / (speed_kmh * 1000 / 3600) = distance_m * 3.6 / speed_kmh
-        edge.distance_m * 3.6 / speed
+        profile.seconds_along(edge)
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
@@ -467,7 +465,7 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TravelModes;
+    use crate::{DrivingConditions, TravelModes};
 
     fn sample_graph() -> Graph {
         let nodes = vec![
@@ -496,6 +494,7 @@ mod tests {
                 duration_s: 72.0,
                 way_id: 100,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: false,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -509,6 +508,7 @@ mod tests {
                 duration_s: 210.0,
                 way_id: 101,
                 road_class: 3,
+                driving_conditions: DrivingConditions::default(),
                 oneway: false,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -522,6 +522,7 @@ mod tests {
                 duration_s: 300.0,
                 way_id: 102,
                 road_class: 4,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -701,6 +702,69 @@ mod tests {
     }
 
     #[test]
+    fn a_speed_limit_sets_the_speed_of_cars_and_trucks_only() {
+        let kilometre_s = |road_class, driving_conditions, profile: SpeedProfile| {
+            let graph = sample_graph();
+            let edge = Edge {
+                distance_m: 1000.0,
+                road_class,
+                driving_conditions,
+                ..graph.edges[0].clone()
+            };
+            graph.edge_weight(&edge, &profile).round()
+        };
+        let limit = |speed_limit_kmh| DrivingConditions {
+            speed_limit_kmh: Some(speed_limit_kmh),
+            ..DrivingConditions::default()
+        };
+        let ramp = DrivingConditions {
+            is_ramp: true,
+            ..DrivingConditions::default()
+        };
+
+        // 34, 85 and 55 km/h
+        assert_eq!(kilometre_s(5, limit(40.0), SpeedProfile::car()), 106.0);
+        assert_eq!(kilometre_s(1, limit(100.0), SpeedProfile::car()), 42.0);
+        assert_eq!(kilometre_s(1, ramp, SpeedProfile::car()), 65.0);
+        // trucks stay at 90 km/h
+        assert_eq!(kilometre_s(1, limit(130.0), SpeedProfile::truck()), 40.0);
+        assert_eq!(kilometre_s(5, limit(10.0), SpeedProfile::bicycle()), 200.0);
+    }
+
+    #[test]
+    fn signals_and_intersections_delay_only_vehicles_that_reach_them() {
+        let mut graph = bent_road(&[false]);
+        graph.edges[0].driving_conditions = DrivingConditions {
+            signals_and_stop_signs: 2,
+            ends_at_intersection: true,
+            ..DrivingConditions::default()
+        };
+        let car = SpeedProfile::car();
+        let weight = |edge: &Edge, profile: &SpeedProfile| graph.edge_weight(edge, profile);
+        let start = snapped(&graph, 48.001, 2.02);
+        let end = snapped(&graph, 48.001, 2.03);
+
+        // 1000 m at 50 km/h is 72 s, two signals are 6 s and the intersection 3.5 s
+        assert!((weight(&graph.edges[0], &car) - (4.0 * 72.0 + 9.5)).abs() < 0.01);
+        assert!((weight(&start.departing_edges()[0], &car) - (2.0 * 72.0 + 9.5)).abs() < 0.01);
+        assert!((weight(&start.arriving_edges()[0], &car) - 2.0 * 72.0).abs() < 0.01);
+        assert!((weight(&start.direct_edge_to(&end).unwrap(), &car) - 72.0).abs() < 0.01);
+        // 4000 m at 5 km/h
+        assert!((weight(&graph.edges[0], &SpeedProfile::pedestrian()) - 2880.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_graph_bin_from_before_speed_limits_is_refused_with_the_rebuild_command() {
+        let mut bytes = sample_graph().to_bytes();
+        bytes[.."itinera-graph-v5".len()].copy_from_slice(b"itinera-graph-v5");
+
+        let error = Graph::from_bytes(&bytes).unwrap_err();
+
+        assert!(matches!(error, SavedFileError::UnknownFormat { .. }));
+        assert!(error.to_string().contains("itinera import"), "{error}");
+    }
+
+    #[test]
     fn coverage_grows_the_node_extent_by_the_longest_edge() {
         let graph = sample_graph();
         let extent = BoundingBox::enclosing(graph.nodes.iter().map(|n| n.coord)).unwrap();
@@ -766,6 +830,7 @@ mod tests {
                 duration_s: 0.0,
                 way_id: 1,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: directions.len() == 1,
                 runs_against_way,
                 open_to: TravelModes::ALL,
@@ -871,6 +936,7 @@ mod tests {
             duration_s: 0.0,
             way_id: i64::from(id) + 1,
             road_class,
+            driving_conditions: DrivingConditions::default(),
             oneway: true,
             runs_against_way: false,
             open_to: TravelModes::ALL,

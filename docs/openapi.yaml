@@ -140,7 +140,7 @@ paths:
           schema:
             type: number
             format: double
-            default: 2.0
+            default: 1.0
             minimum: 0
           description: Lower values follow the road network more closely, infinity gives a convex hull
       responses:

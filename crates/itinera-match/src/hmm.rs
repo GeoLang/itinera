@@ -115,8 +115,8 @@ pub fn match_trace(request: &MapMatchRequest, network: &RoadNetwork) -> MapMatch
     for (seg_idx, dist_m) in &segment_distances {
         let seg = &network.segments[*seg_idx];
         let speed = match request.profile {
-            MatchProfile::Driving => seg.speed_limit_kmh,
-            MatchProfile::Cycling => seg.speed_limit_kmh.min(25.0),
+            MatchProfile::Driving => seg.average_speed_kmh,
+            MatchProfile::Cycling => seg.average_speed_kmh.min(25.0),
             MatchProfile::Walking => 5.0,
         };
         let duration = if speed > 0.0 {
@@ -277,7 +277,7 @@ mod tests {
                     name: name.to_string(),
                     road_class: "residential".to_string(),
                     geometry: vec![[2.00, latitude], [2.01, latitude]],
-                    speed_limit_kmh: 30.0,
+                    average_speed_kmh: 30.0,
                     oneway: false,
                 })
                 .collect(),

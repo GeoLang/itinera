@@ -1,6 +1,6 @@
 use itinera_graph::{TravelMode, TravelModes};
 
-/// Map OSM highway tag to road class (1-7).
+/// Map OSM highway tag to road class (1-8).
 /// Returns 0 for non-routable highways.
 #[must_use]
 pub fn highway_to_road_class(highway: &str) -> u8 {
@@ -11,7 +11,8 @@ pub fn highway_to_road_class(highway: &str) -> u8 {
         "secondary" | "secondary_link" => 4,
         "tertiary" | "tertiary_link" => 5,
         "unclassified" | "road" => 6,
-        "residential" | "living_street" | "service" => 7,
+        "residential" => 7,
+        "living_street" | "service" => 8,
         _ => 0,
     }
 }
@@ -85,27 +86,64 @@ pub fn modes_bound_by_turn_restriction(except: Option<&str>) -> TravelModes {
     })
 }
 
-/// Extract max speed from OSM tags (km/h). Returns None if not specified.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FacingTraffic {
+    Along(WayDirection),
+    Unknown,
+}
+
 #[must_use]
-pub fn max_speed_from_tags(tags: &[(String, String)]) -> Option<f64> {
-    for (k, v) in tags {
-        if k == "maxspeed" {
-            // Handle "50", "50 km/h", "30 mph"
-            let v = v.trim();
-            if let Some(mph_str) = v.strip_suffix("mph") {
-                if let Ok(mph) = mph_str.trim().parse::<f64>() {
-                    return Some(mph * 1.60934);
-                }
-            } else if let Some(kmh_str) = v.strip_suffix("km/h") {
-                if let Ok(kmh) = kmh_str.trim().parse::<f64>() {
-                    return Some(kmh);
-                }
-            } else if let Ok(kmh) = v.parse::<f64>() {
-                return Some(kmh);
-            }
+pub fn signal_or_stop_sign(node_tags: &[(String, String)]) -> Option<FacingTraffic> {
+    let direction_key = match tag_value(node_tags, "highway")? {
+        "traffic_signals" => "traffic_signals:direction",
+        "stop" => "direction",
+        _ => return None,
+    };
+    let direction = tag_value(node_tags, direction_key).or(tag_value(node_tags, "direction"));
+    Some(match direction {
+        Some("forward") => FacingTraffic::Along(WayDirection::Forward),
+        Some("backward") => FacingTraffic::Along(WayDirection::Backward),
+        _ => FacingTraffic::Unknown,
+    })
+}
+
+const KMH_PER_MPH: f64 = 1.609_344;
+const WALKING_PACE_KMH: f64 = 7.0;
+const GERMAN_ADVISORY_LIMIT_KMH: f64 = 130.0;
+
+#[must_use]
+pub fn speed_limit_kmh(tags: &[(String, String)], travelled: WayDirection) -> Option<f64> {
+    let key_for_direction = match travelled {
+        WayDirection::Forward => "maxspeed:forward",
+        WayDirection::Backward => "maxspeed:backward",
+        WayDirection::Both => "maxspeed",
+    };
+    [key_for_direction, "maxspeed"]
+        .into_iter()
+        .find_map(|key| parse_speed_limit_kmh(tag_value(tags, key)?))
+}
+
+fn parse_speed_limit_kmh(value: &str) -> Option<f64> {
+    // osm writes limits set by the kind of area as "FR:urban", "CA-ON:rural" or "FR:zone30"
+    let limit = value.rsplit(':').next()?.trim();
+    let numeric_limit = if let Some(mph) = limit.strip_suffix("mph") {
+        mph.trim().parse::<f64>().ok()? * KMH_PER_MPH
+    } else {
+        match limit {
+            "urban" => 50.0,
+            "rural" => 80.0,
+            "motorway" => 120.0,
+            "none" => GERMAN_ADVISORY_LIMIT_KMH,
+            "walk" | "living_street" => WALKING_PACE_KMH,
+            _ => limit
+                .trim_start_matches("zone")
+                .trim_end_matches("km/h")
+                .trim()
+                .parse()
+                .ok()?,
         }
-    }
-    None
+    };
+    (numeric_limit.is_finite() && numeric_limit > 0.0).then_some(numeric_limit)
 }
 
 #[cfg(test)]
@@ -237,15 +275,37 @@ mod tests {
     }
 
     #[test]
-    fn test_maxspeed() {
-        let tags = vec![("maxspeed".to_string(), "50".to_string())];
-        assert_eq!(max_speed_from_tags(&tags), Some(50.0));
+    fn speed_limits_are_read_in_km_per_hour_for_the_direction_travelled() {
+        let limit = |tags: &[(&str, &str)], travelled: WayDirection| {
+            let tags: Vec<(String, String)> = tags
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect();
+            speed_limit_kmh(&tags, travelled)
+        };
+        for (value, expected) in [
+            ("50", Some(50.0)),
+            ("50 km/h", Some(50.0)),
+            ("30 mph", Some(48.280_32)),
+            ("CA:urban", Some(50.0)),
+            ("FR:zone30", Some(30.0)),
+            ("FR:30", Some(30.0)),
+            ("DE:motorway", Some(120.0)),
+            ("none", Some(130.0)),
+            ("signals", None),
+            ("0", None),
+            ("NaN", None),
+        ] {
+            assert_eq!(
+                limit(&[("maxspeed", value)], WayDirection::Forward),
+                expected,
+                "{value}"
+            );
+        }
 
-        let tags_mph = vec![("maxspeed".to_string(), "30 mph".to_string())];
-        let speed = max_speed_from_tags(&tags_mph).unwrap();
-        assert!((speed - 48.28).abs() < 0.1);
-
-        let tags_none: Vec<(String, String)> = vec![];
-        assert_eq!(max_speed_from_tags(&tags_none), None);
+        let uphill_is_slower = [("maxspeed", "80"), ("maxspeed:backward", "50")];
+        assert_eq!(limit(&uphill_is_slower, WayDirection::Forward), Some(80.0));
+        assert_eq!(limit(&uphill_is_slower, WayDirection::Backward), Some(50.0));
+        assert_eq!(limit(&[], WayDirection::Forward), None);
     }
 }

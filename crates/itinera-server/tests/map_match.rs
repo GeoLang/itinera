@@ -3,7 +3,9 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
-use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes};
+use itinera_graph::{
+    Coord, DrivingConditions, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes,
+};
 use itinera_server::{AppState, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -30,6 +32,10 @@ fn bidi(from: u32, to: u32, distance_m: f64, way_id: i64, name: &str) -> Vec<Edg
         duration_s: 0.0,
         way_id,
         road_class: 5,
+        driving_conditions: DrivingConditions {
+            speed_limit_kmh: Some(40.0),
+            ..DrivingConditions::default()
+        },
         oneway: false,
         runs_against_way,
         open_to: TravelModes::ALL,
@@ -107,7 +113,8 @@ async fn trace_along_one_side_matches_that_road() {
     assert_eq!(roads.len(), 1);
     assert_eq!(roads[0]["road_name"], WEST_SIDE);
     assert_eq!(roads[0]["road_class"], "tertiary");
-    assert_eq!(roads[0]["speed_kmh"].as_f64().unwrap(), 50.0);
+    // cars average 85 % of a 40 km/h limit
+    assert!((roads[0]["speed_kmh"].as_f64().unwrap() - 34.0).abs() < 1e-9);
     assert!(body["total_distance_m"].as_f64().unwrap() > 0.0);
 }
 

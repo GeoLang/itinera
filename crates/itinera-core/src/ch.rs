@@ -2,15 +2,15 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use itinera_graph::{
-    DirectedWay, Edge, Graph, NodeId, RoadPoint, SavedFile, SavedFileError, SpeedProfile,
-    TravelMode, TravelModes,
+    DirectedWay, DrivingConditions, Edge, Graph, NodeId, RoadPoint, SavedFile, SavedFileError,
+    SpeedProfile, TravelMode, TravelModes,
 };
 
 use crate::route::{Route, route_from_edges};
 use crate::search_end::{SearchEnd, cheapest_partial_edge, search_goals, search_starts};
 
 const CH_FILE: SavedFile = SavedFile {
-    magic: "itinera-ch-v5",
+    magic: "itinera-ch-v6",
     rebuild_command: "itinera preprocess",
 };
 
@@ -229,6 +229,7 @@ impl ContractionHierarchy {
                             duration_s: shortcut_cost,
                             way_id: -1,
                             road_class: 0,
+                            driving_conditions: DrivingConditions::default(),
                             oneway: true,
                             runs_against_way: false,
                             open_to: TravelModes::ALL,
@@ -710,6 +711,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 1,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -723,6 +725,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 2,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -736,6 +739,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 3,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -749,6 +753,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 1,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -762,6 +767,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 2,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -775,6 +781,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 3,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -861,6 +868,7 @@ mod tests {
                 duration_s: 0.0,
                 way_id: 1,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -918,6 +926,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 1,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -931,6 +940,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 2,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -944,6 +954,7 @@ mod tests {
                 duration_s: 80.0,
                 way_id: 3,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -957,6 +968,7 @@ mod tests {
                 duration_s: 80.0,
                 way_id: 4,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,

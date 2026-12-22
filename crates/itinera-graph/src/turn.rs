@@ -56,12 +56,3 @@ pub enum RestrictionType {
     /// Only this turn is allowed from the via node.
     Only,
 }
-
-/// Turn cost at a node (seconds penalty).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TurnCost {
-    pub via_node: NodeId,
-    pub from_edge_idx: u32,
-    pub to_edge_idx: u32,
-    pub cost_s: f64,
-}

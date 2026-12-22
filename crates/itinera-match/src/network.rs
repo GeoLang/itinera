@@ -79,7 +79,7 @@ impl RoadNetwork {
                     [-122.4100, 37.7800],
                     [-122.4050, 37.7830],
                 ],
-                speed_limit_kmh: 40.0,
+                average_speed_kmh: 40.0,
                 oneway: false,
             },
             RoadSegment {
@@ -93,7 +93,7 @@ impl RoadNetwork {
                     [-122.4100, 37.7780],
                     [-122.4050, 37.7810],
                 ],
-                speed_limit_kmh: 35.0,
+                average_speed_kmh: 35.0,
                 oneway: false,
             },
             RoadSegment {
@@ -106,7 +106,7 @@ impl RoadNetwork {
                     [-122.3940, 37.7800],
                     [-122.3940, 37.7850],
                 ],
-                speed_limit_kmh: 35.0,
+                average_speed_kmh: 35.0,
                 oneway: false,
             },
             RoadSegment {
@@ -119,7 +119,7 @@ impl RoadNetwork {
                     [-122.4150, 37.7730],
                     [-122.4100, 37.7730],
                 ],
-                speed_limit_kmh: 30.0,
+                average_speed_kmh: 30.0,
                 oneway: true,
             },
             RoadSegment {
@@ -132,7 +132,7 @@ impl RoadNetwork {
                     [-122.4150, 37.7715],
                     [-122.4100, 37.7715],
                 ],
-                speed_limit_kmh: 30.0,
+                average_speed_kmh: 30.0,
                 oneway: true,
             },
         ])

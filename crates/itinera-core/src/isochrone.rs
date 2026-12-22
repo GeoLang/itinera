@@ -8,7 +8,7 @@ use itinera_graph::{Coord, Graph, NodeId, RoadPoint, SpeedProfile};
 use crate::search_end::search_starts;
 
 /// Default hull concavity. Lower values hug the network more closely, infinity gives a convex hull.
-pub const DEFAULT_CONCAVITY: f64 = 2.0;
+pub const DEFAULT_CONCAVITY: f64 = 1.0;
 
 /// Isochrone result — set of reachable nodes within a time budget.
 #[derive(Debug, Clone)]
@@ -156,7 +156,7 @@ fn concave_hull(points: &[Coord], concavity: f64) -> Vec<Coord> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use itinera_graph::{Edge, Node, TravelModes};
+    use itinera_graph::{DrivingConditions, Edge, Node, TravelModes};
 
     fn grid_graph() -> Graph {
         // 3x3 grid:
@@ -210,6 +210,7 @@ mod tests {
                 duration_s: 60.0,
                 way_id: i as i64,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -250,6 +251,7 @@ mod tests {
                         duration_s: 60.0,
                         way_id,
                         road_class: 5,
+                        driving_conditions: DrivingConditions::default(),
                         oneway: true,
                         runs_against_way: false,
                         open_to: TravelModes::ALL,

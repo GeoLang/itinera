@@ -20,7 +20,7 @@ pub fn dijkstra(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use itinera_graph::{Coord, Edge, Node, NodeId, TravelModes};
+    use itinera_graph::{Coord, DrivingConditions, Edge, Node, NodeId, TravelModes};
 
     fn test_graph() -> Graph {
         // Simple 4-node graph:
@@ -58,6 +58,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 1,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -71,6 +72,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 2,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -84,6 +86,7 @@ mod tests {
                 duration_s: 25.0,
                 way_id: 3,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -97,6 +100,7 @@ mod tests {
                 duration_s: 5.0,
                 way_id: 4,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -169,6 +173,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 1,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -182,6 +187,7 @@ mod tests {
                 duration_s: 10.0,
                 way_id: 2,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -195,6 +201,7 @@ mod tests {
                 duration_s: 80.0,
                 way_id: 3,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,
@@ -208,6 +215,7 @@ mod tests {
                 duration_s: 80.0,
                 way_id: 4,
                 road_class: 5,
+                driving_conditions: DrivingConditions::default(),
                 oneway: true,
                 runs_against_way: false,
                 open_to: TravelModes::ALL,

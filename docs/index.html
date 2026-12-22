@@ -78,10 +78,10 @@
 <div class="card">
 <h3>Routing Profiles</h3>
 <ul>
-<li>Car, 130 km/h on motorways down to 30 on residential</li>
+<li>Car, 85 % of the speed limit, plus a delay at signals and intersections</li>
 <li>Bicycle, no motorway access</li>
 <li>Pedestrian, 5 km/h, roads only since footways are not imported</li>
-<li>Truck, a lower speed table with no weight or height limits</li>
+<li>Truck, like a car but never over 90 km/h, with no weight or height limits</li>
 <li>A new profile means a new speed table in Rust</li>
 </ul>
 </div>
@@ -166,7 +166,7 @@
 <tr><td>GET</td><td><code>/metrics</code></td><td>Prometheus metrics</td></tr>
 </tbody>
 </table></div>
-<p style="margin-top:16px;color:var(--muted)"><strong>Query params:</strong> <code>profile</code> (car, bicycle, pedestrian, truck, defaulting to the server's <code>--profile</code>), <code>algorithm</code> on <code>/route</code> (astar by default, dijkstra, ch), <code>concavity</code> on <code>/isochrone</code> (default 2.0, lower follows the road network more closely)</p>
+<p style="margin-top:16px;color:var(--muted)"><strong>Query params:</strong> <code>profile</code> (car, bicycle, pedestrian, truck, defaulting to the server's <code>--profile</code>), <code>algorithm</code> on <code>/route</code> (astar by default, dijkstra, ch), <code>concavity</code> on <code>/isochrone</code> (default 1.0, lower follows the road network more closely)</p>
 <p style="margin-top:16px;color:var(--muted)"><strong>Auth:</strong> set <code>ITINERA_JWT_SECRET</code> and every endpoint except <code>/health</code>, <code>/healthz</code>, <code>/readyz</code> and <code>/metrics</code> requires an HS256 bearer JWT signed with it, carrying <code>sub</code>, <code>exp</code> and <code>role</code>. Leave it unset and the server answers everything. The full request and response shapes are in <a href="./openapi.yaml">openapi.yaml</a>.</p>
 </div>
 </section>

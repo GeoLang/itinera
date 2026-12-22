@@ -133,7 +133,7 @@ The full request and response shapes are in [docs/openapi.yaml](docs/openapi.yam
 **Query parameters:**
 - `profile`: `car`, `bicycle`, `pedestrian`, `truck`. Defaults to the server's `--profile`.
 - `algorithm`, `/route` only: `astar` (default), `dijkstra`, `ch`.
-- `concavity`, `/isochrone` only: `2.0` (default), zero or greater. Lower values follow the road network more closely, infinity gives a convex boundary.
+- `concavity`, `/isochrone` only: `1.0` (default), zero or greater. Lower values follow the road network more closely, infinity gives a convex boundary.
 
 **Public transit:** `/transit/plan` returns every journey for which no other one leaves as late and arrives as early with as few rides, ordered by arrival, or by departure with the latest first for `arrival`. `window_minutes` is 1 to 120. A journey in the window is left out when one that leaves later, also after the window, arrives as early with as few rides. `max_walk_s` (default 900, at most 1800) limits the first and the last walk. Walks between stops take at most 10 minutes, and a change takes 60 s on top of the walk. Inside a station with `pathways.txt` data, walks between platforms and to the street take the time of the pathways and go through an entrance. Without it, a platform is reached straight from the closest road, and platforms of one station are at least 120 s apart. Walking uses roads only, see [Routing Profiles](#routing-profiles). `transfers.txt` rows for a route or a trip and `stop_times.txt` rows with a pickup window are skipped, and so are trips with one stop. They are counted in `/transit/feeds`. Any other row that cannot be read fails the load, and `load_error` in `/transit/feeds` has the file and the line.
 
@@ -191,14 +191,32 @@ CH preprocessing time grows steeply with node count because the node ordering re
 
 ## Routing Profiles
 
-| Profile | Motorway | Trunk | Primary | Secondary | Tertiary | Unclassified | Residential |
-|---------|----------|-------|---------|-----------|----------|--------------|-------------|
-| Car | 130 | 100 | 80 | 60 | 50 | 40 | 30 |
-| Truck | 90 | 80 | 60 | 50 | 40 | 30 | 20 |
-| Bicycle | no access | 25 | 22 | 20 | 18 | 16 | 15 |
-| Pedestrian | no access | 5 | 5 | 5 | 5 | 5 | 5 |
+| Profile | Motorway | Trunk | Primary | Secondary | Tertiary | Unclassified | Residential | Service |
+|---------|----------|-------|---------|-----------|----------|--------------|-------------|---------|
+| Car, no `maxspeed` | 110 | 85 | 75 | 60 | 50 | 30 | 25 | 15 |
+| Bicycle | no access | 25 | 22 | 20 | 18 | 16 | 15 | 15 |
+| Pedestrian | no access | 5 | 5 | 5 | 5 | 5 | 5 | 5 |
 
-Speeds in km/h. `*_link` roads take their parent's class, `road` counts as unclassified, and `living_street` and `service` as residential. Import skips every other `highway` value, including `footway`, `path`, `cycleway` and `track`, so the bicycle and pedestrian profiles route on roads only. A road whose `access`, `vehicle`, `motor_vehicle`, `motorcar`, `hgv`, `bicycle` or `foot` tag is `no`, `private` or reserved for buses, farming, forestry, military or emergency use is closed to the profiles that tag covers. Pedestrians go both ways along one-way roads, every other profile follows them. The truck table has no weight or height limits. `bike`, `foot`, `walk` and `hgv` are accepted as profile aliases.
+Speeds in km/h. On a road with a `maxspeed`, cars drive at 85 % of it. `maxspeed:forward`, `maxspeed:backward`, mph and values such as `CA:urban` and `FR:zone30` are read. Without one, ramps are driven at half the speed of their class. A car loses 3 s at each `traffic_signals` or `stop` node, and 3.5 s at each intersection of three or more streets, except on motorways and trunk roads. Service roads do not count as streets there. Trucks drive like cars, but never over 90 km/h. These times are used by every endpoint, including `/match` and contraction hierarchies.
+
+`*_link` roads take their parent's class, `road` counts as unclassified, and `living_street` as service. Import skips every other `highway` value, including `footway`, `path`, `cycleway` and `track`, so the bicycle and pedestrian profiles route on roads only. A road whose `access`, `vehicle`, `motor_vehicle`, `motorcar`, `hgv`, `bicycle` or `foot` tag is `no`, `private` or reserved for buses, farming, forestry, military or emergency use is closed to the profiles that tag covers. Pedestrians go both ways along one-way roads, every other profile follows them. Truck weight and height limits are not checked. `bike`, `foot`, `walk` and `hgv` are accepted as profile aliases.
+
+### What drive times represent
+
+An average drive. There is no live or historical traffic, so rush hour in a city takes longer. Turns and hills add no time.
+
+The numbers above were chosen to fall between two other engines, OSRM with its car profile and Valhalla with the [OpenStreetMapSpeeds](https://github.com/OpenStreetMapSpeeds/schema) table of speeds from GPS traces, which its public server also gives. Those two differ from each other by 10 to 44 % at the median. The error is measured on about 105 trips of 1 to 40 km per place that were not used to choose the numbers, and nothing from Bern was used. The area is that of ten 10 minute isochrones divided by Valhalla's.
+
+| Place | OSRM, median and 90th percentile | Valhalla, median and 90th percentile | Isochrone area |
+|-------|-------|-------|-------|
+| Toronto | 11 %, 22 % | 8 %, 20 % | 1.4 |
+| Paris | 14 %, 30 % | 20 %, 38 % | 2.1 |
+| Finger Lakes, rural New York | 5 %, 14 % | 8 %, 20 % | 1.2 |
+| Bern and around | 7 %, 18 % | 8 %, 21 % | 1.3 |
+
+In Paris the times are 14 % longer than OSRM's and 20 % shorter than Valhalla's, so drive areas there are too large if Valhalla is right.
+
+An isochrone that starts in a car park begins at the closest road open to cars, so it can be too large at a mall.
 
 ## Maneuver Detection
 

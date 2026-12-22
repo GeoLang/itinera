@@ -1,14 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
+use std::ops::RangeInclusive;
 
 use itinera_graph::{
-    BoundingBox, Coord, Edge, Graph, Node, NodeId, TravelMode, TravelModes, TurnRestriction,
+    BoundingBox, Coord, DrivingConditions, Edge, Graph, Node, NodeId, TravelMode, TravelModes,
+    TurnRestriction,
 };
 
 use crate::error::OsmError;
 use crate::tags::{
-    WayDirection, highway_to_road_class, modes_allowed_on_way, modes_bound_by_turn_restriction,
-    way_direction,
+    FacingTraffic, WayDirection, highway_to_road_class, modes_allowed_on_way,
+    modes_bound_by_turn_restriction, signal_or_stop_sign, speed_limit_kmh, way_direction,
 };
 
 /// Statistics from an OSM import.
@@ -26,6 +28,7 @@ pub struct ImportStats {
 pub struct OsmImporter {
     /// All parsed OSM nodes (id -> coord).
     pub(crate) osm_nodes: HashMap<i64, Coord>,
+    pub(crate) signals_and_stop_signs: HashMap<i64, FacingTraffic>,
     /// Parsed ways.
     pub(crate) ways: Vec<OsmWay>,
     /// Parsed turn restrictions from relations.
@@ -48,11 +51,67 @@ pub(crate) struct OsmRestriction {
     pub(crate) except: Option<String>,
 }
 
+const FIRST_CLASS_WITH_INTERSECTIONS: u8 = 3;
+const SERVICE_ROAD_CLASS: u8 = 8;
+
+fn intersections(ways: &[OsmWay]) -> HashSet<i64> {
+    let mut streets_meeting: HashMap<i64, u32> = HashMap::new();
+    for way in ways {
+        if highway_to_road_class(&way.highway) == SERVICE_ROAD_CLASS {
+            continue;
+        }
+        for pair in way.node_refs.windows(2) {
+            for &node_ref in pair {
+                *streets_meeting.entry(node_ref).or_insert(0) += 1;
+            }
+        }
+    }
+    streets_meeting
+        .into_iter()
+        .filter(|&(_, streets)| streets >= 3)
+        .map(|(node_ref, _)| node_ref)
+        .collect()
+}
+
+fn driving_conditions(
+    way: &OsmWay,
+    segment: RangeInclusive<usize>,
+    travelled: WayDirection,
+    signals_and_stop_signs: &HashMap<i64, FacingTraffic>,
+    intersections: &HashSet<i64>,
+) -> DrivingConditions {
+    let (first, last) = (*segment.start(), *segment.end());
+    let (start, end) = match travelled {
+        WayDirection::Backward => (last, first),
+        WayDirection::Forward | WayDirection::Both => (first, last),
+    };
+    let stops = segment
+        .filter(|&index| index != start)
+        .filter(|&index| {
+            let to_start = index.abs_diff(start);
+            let to_end = index.abs_diff(end);
+            match signals_and_stop_signs.get(&way.node_refs[index]) {
+                None => false,
+                Some(FacingTraffic::Along(faced)) => *faced == travelled,
+                Some(FacingTraffic::Unknown) => to_end <= to_start,
+            }
+        })
+        .count();
+    DrivingConditions {
+        speed_limit_kmh: speed_limit_kmh(&way.tags, travelled),
+        is_ramp: way.highway.ends_with("_link"),
+        signals_and_stop_signs: u8::try_from(stops).unwrap_or(u8::MAX),
+        ends_at_intersection: highway_to_road_class(&way.highway) >= FIRST_CLASS_WITH_INTERSECTIONS
+            && intersections.contains(&way.node_refs[end]),
+    }
+}
+
 impl OsmImporter {
     #[must_use]
     pub fn new() -> Self {
         Self {
             osm_nodes: HashMap::new(),
+            signals_and_stop_signs: HashMap::new(),
             ways: Vec::new(),
             restrictions: Vec::new(),
             declared_bounds: None,
@@ -61,6 +120,7 @@ impl OsmImporter {
 
     /// Parse OSM XML from a reader.
     pub fn parse_xml<R: BufRead>(&mut self, reader: R) -> Result<(), OsmError> {
+        let mut current_node: Option<(i64, Vec<(String, String)>)> = None;
         let mut in_way = false;
         let mut in_relation = false;
         let mut current_way: Option<OsmWay> = None;
@@ -77,7 +137,15 @@ impl OsmImporter {
             else if trimmed.starts_with("<node ") {
                 if let Some((id, lat, lon)) = parse_node_attrs(trimmed) {
                     self.osm_nodes.insert(id, Coord::new(lat, lon));
+                    current_node = (!trimmed.ends_with("/>")).then(|| (id, Vec::new()));
                 }
+            } else if trimmed.starts_with("</node>") {
+                if let Some((id, tags)) = current_node.take() {
+                    self.signals_and_stop_signs
+                        .extend(signal_or_stop_sign(&tags).map(|facing| (id, facing)));
+                }
+            } else if let Some((_, tags)) = &mut current_node {
+                tags.extend(parse_tag(trimmed));
             }
             // Parse <way> elements
             else if trimmed.starts_with("<way ") {
@@ -206,6 +274,8 @@ impl OsmImporter {
 
         stats.nodes_in_graph = nodes.len();
 
+        let intersections = intersections(&self.ways);
+
         // Build edges from ways
         let mut edges = Vec::new();
 
@@ -258,6 +328,16 @@ impl OsmImporter {
                             .sum();
                         let bends = &known_points[1..known_points.len() - 1];
 
+                        let conditions = |travelled| {
+                            driving_conditions(
+                                way,
+                                segment_start..=i,
+                                travelled,
+                                &self.signals_and_stop_signs,
+                                &intersections,
+                            )
+                        };
+
                         edges.push(Edge {
                             from: NodeId(from_id),
                             to: NodeId(to_id),
@@ -265,6 +345,7 @@ impl OsmImporter {
                             duration_s: 0.0, // Computed from profile at query time
                             way_id,
                             road_class,
+                            driving_conditions: conditions(WayDirection::Forward),
                             oneway,
                             runs_against_way: false,
                             open_to: open_along_way,
@@ -278,6 +359,7 @@ impl OsmImporter {
                             duration_s: 0.0,
                             way_id,
                             road_class,
+                            driving_conditions: conditions(WayDirection::Backward),
                             oneway,
                             runs_against_way: true,
                             open_to: open_against_way,
@@ -722,6 +804,76 @@ mod tests {
         hops.sort_unstable();
 
         assert_eq!(hops, vec![(1, 2), (2, 3), (3, 1)]);
+    }
+
+    #[test]
+    fn signals_limits_and_intersections_reach_the_edges_that_meet_them() {
+        // way 100 meets way 101 at node 3 and a driveway at node 2, and continues as way 102 at 4
+        let graph = graph_from(
+            r#"<osm version="0.6">
+  <node id="1" lat="48.00" lon="2.00"/>
+  <node id="2" lat="48.00" lon="2.01"/>
+  <node id="21" lat="48.00" lon="2.015">
+    <tag k="highway" v="traffic_signals"/>
+    <tag k="traffic_signals:direction" v="forward"/>
+  </node>
+  <node id="3" lat="48.00" lon="2.02"/>
+  <node id="4" lat="48.00" lon="2.03"/>
+  <node id="5" lat="48.00" lon="2.04">
+    <tag k="highway" v="stop"/>
+  </node>
+  <node id="6" lat="48.01" lon="2.02"/>
+  <node id="7" lat="48.01" lon="2.01"/>
+  <way id="100">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <nd ref="21"/>
+    <nd ref="3"/>
+    <nd ref="4"/>
+    <tag k="highway" v="secondary"/>
+    <tag k="maxspeed:forward" v="50"/>
+    <tag k="maxspeed:backward" v="70"/>
+  </way>
+  <way id="101">
+    <nd ref="3"/>
+    <nd ref="6"/>
+    <tag k="highway" v="residential"/>
+  </way>
+  <way id="102">
+    <nd ref="4"/>
+    <nd ref="5"/>
+    <tag k="highway" v="secondary_link"/>
+  </way>
+  <way id="103">
+    <nd ref="2"/>
+    <nd ref="7"/>
+    <tag k="highway" v="service"/>
+  </way>
+</osm>"#,
+        );
+        let conditions = |from: i64, to: i64| {
+            graph
+                .edges
+                .iter()
+                .find(|edge| osm_id(&graph, edge.from) == from && osm_id(&graph, edge.to) == to)
+                .unwrap()
+                .driving_conditions
+        };
+        let expected = |limit, signals_and_stop_signs, ends_at_intersection| DrivingConditions {
+            speed_limit_kmh: limit,
+            is_ramp: false,
+            signals_and_stop_signs,
+            ends_at_intersection,
+        };
+
+        assert_eq!(conditions(1, 2), expected(Some(50.0), 0, false));
+        assert_eq!(conditions(2, 3), expected(Some(50.0), 1, true));
+        assert_eq!(conditions(3, 2), expected(Some(70.0), 0, false));
+        assert_eq!(conditions(3, 4), expected(Some(50.0), 0, false));
+        assert_eq!(conditions(6, 3), expected(None, 0, true));
+        assert!(conditions(4, 5).is_ramp);
+        assert_eq!(conditions(4, 5).signals_and_stop_signs, 1);
+        assert_eq!(conditions(5, 4).signals_and_stop_signs, 0);
     }
 
     #[test]

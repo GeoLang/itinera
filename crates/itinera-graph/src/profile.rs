@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use crate::Edge;
+
 /// Travel mode for routing profiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TravelMode {
@@ -46,7 +48,17 @@ impl TravelModes {
 pub struct SpeedProfile {
     pub mode: TravelMode,
     /// Speeds indexed by road_class (1-based, index 0 unused).
-    pub speeds_kmh: [f64; 8],
+    pub speeds_kmh: [f64; 9],
+    pub motor: Option<MotorTiming>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MotorTiming {
+    pub share_of_speed_limit: f64,
+    pub top_speed_kmh: f64,
+    pub ramp_share_of_class_speed: f64,
+    pub signal_s: f64,
+    pub intersection_s: f64,
 }
 
 impl SpeedProfile {
@@ -55,16 +67,25 @@ impl SpeedProfile {
     pub fn car() -> Self {
         Self {
             mode: TravelMode::Car,
+            // for roads without a speed limit in osm
             speeds_kmh: [
                 0.0,   // unused index 0
-                130.0, // motorway
-                100.0, // trunk
-                80.0,  // primary
+                110.0, // motorway
+                85.0,  // trunk
+                75.0,  // primary
                 60.0,  // secondary
                 50.0,  // tertiary
-                40.0,  // unclassified
-                30.0,  // residential
+                30.0,  // unclassified
+                25.0,  // residential
+                15.0,  // service
             ],
+            motor: Some(MotorTiming {
+                share_of_speed_limit: 0.85,
+                top_speed_kmh: 120.0,
+                ramp_share_of_class_speed: 0.5,
+                signal_s: 3.0,
+                intersection_s: 3.5,
+            }),
         }
     }
 
@@ -82,7 +103,9 @@ impl SpeedProfile {
                 18.0, // tertiary
                 16.0, // unclassified
                 15.0, // residential
+                15.0, // service
             ],
+            motor: None,
         }
     }
 
@@ -100,26 +123,59 @@ impl SpeedProfile {
                 5.0, // tertiary
                 5.0, // unclassified
                 5.0, // residential
+                5.0, // service
             ],
+            motor: None,
         }
     }
 
     /// Default truck speed profile.
     #[must_use]
     pub fn truck() -> Self {
+        let car = Self::car();
         Self {
             mode: TravelMode::Truck,
-            speeds_kmh: [
-                0.0,  // unused
-                90.0, // motorway
-                80.0, // trunk
-                60.0, // primary
-                50.0, // secondary
-                40.0, // tertiary
-                30.0, // unclassified
-                20.0, // residential
-            ],
+            motor: car.motor.map(|motor| MotorTiming {
+                top_speed_kmh: 90.0,
+                ..motor
+            }),
+            ..car
         }
+    }
+
+    #[must_use]
+    pub fn seconds_along(&self, edge: &Edge) -> f64 {
+        // distance_m / (speed_kmh * 1000 / 3600) = distance_m * 3.6 / speed_kmh
+        edge.distance_m * 3.6 / self.speed_on(edge) + self.seconds_lost_at_junctions(edge)
+    }
+
+    #[must_use]
+    pub fn speed_on(&self, edge: &Edge) -> f64 {
+        let class_speed = self.speed_for_class(edge.road_class);
+        let Some(motor) = &self.motor else {
+            return class_speed;
+        };
+        let conditions = &edge.driving_conditions;
+        let speed = match conditions.speed_limit_kmh {
+            _ if class_speed <= 0.0 => 0.0,
+            Some(limit) => limit * motor.share_of_speed_limit,
+            None if conditions.is_ramp => class_speed * motor.ramp_share_of_class_speed,
+            None => class_speed,
+        };
+        speed.min(motor.top_speed_kmh)
+    }
+
+    fn seconds_lost_at_junctions(&self, edge: &Edge) -> f64 {
+        let Some(motor) = &self.motor else {
+            return 0.0;
+        };
+        let conditions = &edge.driving_conditions;
+        let intersection_s = if conditions.ends_at_intersection {
+            motor.intersection_s
+        } else {
+            0.0
+        };
+        f64::from(conditions.signals_and_stop_signs) * motor.signal_s + intersection_s
     }
 
     /// Get speed for a given road class. Returns 0 if road is not accessible.

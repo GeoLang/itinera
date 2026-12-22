@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use itinera_graph::{Coord, Edge, Graph, Node, NodeId, TravelModes};
+use itinera_graph::{Coord, DrivingConditions, Edge, Graph, Node, NodeId, TravelModes};
 use zip::write::SimpleFileOptions;
 
 const METRES_PER_DEGREE: f64 = 111_194.926_644_558_74;
@@ -29,6 +29,7 @@ pub fn straight_road() -> Graph {
             duration_s: 0.0,
             way_id: 1,
             road_class: 5,
+            driving_conditions: DrivingConditions::default(),
             oneway: false,
             runs_against_way: from > to,
             open_to: TravelModes::ALL,

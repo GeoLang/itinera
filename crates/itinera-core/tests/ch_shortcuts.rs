@@ -7,8 +7,8 @@ use itinera_core::network_analysis::od_matrix;
 use itinera_core::{ContractionHierarchy, Route, dijkstra};
 use itinera_graph::turn::RestrictionType;
 use itinera_graph::{
-    BoundingBox, Coord, DirectedWay, Edge, Graph, Node, NodeId, RoadPoint, SpeedProfile,
-    TravelMode, TravelModes, TurnRestriction,
+    BoundingBox, Coord, DirectedWay, DrivingConditions, Edge, Graph, Node, NodeId, RoadPoint,
+    SpeedProfile, TravelMode, TravelModes, TurnRestriction,
 };
 
 const CELL_DEGREES: f64 = 0.001;
@@ -65,6 +65,12 @@ fn varied_grid(side: u32) -> Graph {
                         duration_s: 0.0,
                         way_id,
                         road_class,
+                        driving_conditions: DrivingConditions {
+                            speed_limit_kmh: to.is_multiple_of(3).then_some(30.0),
+                            is_ramp: false,
+                            signals_and_stop_signs: u8::from(to.is_multiple_of(4)),
+                            ends_at_intersection: !to.is_multiple_of(5),
+                        },
                         oneway: false,
                         runs_against_way: from > to,
                         open_to: TravelModes::ALL,
@@ -227,6 +233,7 @@ fn edge(from: u32, to: u32, way_id: i64, distance_m: f64) -> Edge {
         duration_s: 0.0,
         way_id,
         road_class: TERTIARY_CLASS,
+        driving_conditions: DrivingConditions::default(),
         oneway: true,
         runs_against_way: false,
         open_to: TravelModes::ALL,

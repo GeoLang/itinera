@@ -1,4 +1,4 @@
-use crate::{Coord, Edge, NodeId};
+use crate::{Coord, DrivingConditions, Edge, NodeId};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RoadPoint {
@@ -18,11 +18,17 @@ pub struct EdgePosition {
 }
 
 impl EdgePosition {
-    fn part(&self, fraction: f64, geometry: Vec<Coord>) -> Edge {
+    fn part(
+        &self,
+        fraction: f64,
+        geometry: Vec<Coord>,
+        driving_conditions: DrivingConditions,
+    ) -> Edge {
         Edge {
             distance_m: self.edge.distance_m * fraction,
             duration_s: self.edge.duration_s * fraction,
             geometry,
+            driving_conditions,
             ..self.edge.clone()
         }
     }
@@ -50,7 +56,11 @@ impl RoadPoint {
             .iter()
             .map(|position| {
                 let bends_after = &position.edge.geometry[position.bends_before..];
-                position.part(1.0 - position.fraction, [&[*coord], bends_after].concat())
+                position.part(
+                    1.0 - position.fraction,
+                    [&[*coord], bends_after].concat(),
+                    position.edge.driving_conditions,
+                )
             })
             .collect()
     }
@@ -64,7 +74,11 @@ impl RoadPoint {
             .iter()
             .map(|position| {
                 let bends_before = &position.edge.geometry[..position.bends_before];
-                position.part(position.fraction, [bends_before, &[*coord]].concat())
+                position.part(
+                    position.fraction,
+                    [bends_before, &[*coord]].concat(),
+                    position.edge.driving_conditions.before_reaching_the_end(),
+                )
             })
             .collect()
     }
@@ -89,6 +103,7 @@ impl RoadPoint {
             Some(start.part(
                 end.fraction - start.fraction,
                 [&[*coord], bends_between, &[*target_coord]].concat(),
+                start.edge.driving_conditions.before_reaching_the_end(),
             ))
         })
     }

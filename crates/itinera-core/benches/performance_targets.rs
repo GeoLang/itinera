@@ -5,7 +5,9 @@ use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use itinera_core::{ContractionHierarchy, DEFAULT_CONCAVITY, isochrone};
-use itinera_graph::{Coord, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes};
+use itinera_graph::{
+    Coord, DrivingConditions, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes,
+};
 use itinera_osm::OsmImporter;
 
 /// Spacing between neighbouring intersections, about 111 m.
@@ -102,6 +104,7 @@ fn grid_parts(side: u32, style: GridStyle) -> (Vec<Node>, Vec<Edge>) {
                         duration_s: 0.0,
                         way_id: way_id(side, line, horizontal),
                         road_class: road_class(style, line),
+                        driving_conditions: DrivingConditions::default(),
                         oneway: false,
                         runs_against_way: false,
                         open_to: TravelModes::ALL,
