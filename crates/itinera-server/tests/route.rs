@@ -166,3 +166,22 @@ async fn every_endpoint_starts_and_ends_at_the_closest_point_on_the_road() {
         assert!((isochrone["snap_distance_m"].as_f64().unwrap() - 111.19).abs() < 0.01);
     }
 }
+
+#[tokio::test]
+async fn a_served_route_is_counted_in_the_metrics() {
+    let route = "/route?from=48.0,2.00&to=48.0,2.02";
+    let (status, _) = get(state_with_car_hierarchy(), route).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let request = Request::builder()
+        .uri("/metrics")
+        .body(Body::empty())
+        .unwrap();
+    let response = router(state_with_car_hierarchy())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let metrics = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(metrics.contains("itinera_route_requests"), "{metrics}");
+}
