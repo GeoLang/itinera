@@ -33,4 +33,8 @@ if [ ! -f /data/graph.bin ]; then
     exec sleep infinity
 fi
 
+if [ "$1" = "serve" ] && ls /data/gtfs/*.zip >/dev/null 2>&1; then
+    set -- "$@" --gtfs /data/gtfs
+fi
+
 exec $run_as itinera "$@"

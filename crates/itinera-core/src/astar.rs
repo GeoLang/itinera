@@ -47,10 +47,11 @@ fn travel_time_heuristic(from: Coord, to: Coord) -> f64 {
     dist / 41.67
 }
 
-type NodeAndIncomingWay = (u32, DirectedWay);
-type PreviousEdges<'graph> = HashMap<NodeAndIncomingWay, (NodeAndIncomingWay, &'graph Edge)>;
+pub(crate) type NodeAndIncomingWay = (u32, DirectedWay);
+pub(crate) type PreviousEdges<'graph> =
+    HashMap<NodeAndIncomingWay, (NodeAndIncomingWay, &'graph Edge)>;
 
-fn search<'graph>(
+pub(crate) fn search<'graph>(
     graph: &'graph Graph,
     starts: &[SearchEnd],
     profile: &SpeedProfile,
@@ -202,56 +203,6 @@ pub(crate) fn astar_search(
     Ok(route_from_edges(
         graph, source, target, &edges, profile, duration_s,
     ))
-}
-
-pub(crate) fn travel_times(
-    graph: &Graph,
-    source: &RoadPoint,
-    targets: &[RoadPoint],
-    profile: &SpeedProfile,
-) -> Vec<Option<f64>> {
-    let mut seconds_to: Vec<f64> = targets
-        .iter()
-        .map(|target| {
-            source
-                .direct_edge_to(target)
-                .map_or(f64::INFINITY, |edge| graph.edge_weight(&edge, profile))
-        })
-        .collect();
-    let mut goals_at: HashMap<NodeId, Vec<(usize, SearchEnd)>> = HashMap::new();
-    for (target_index, target) in targets.iter().enumerate() {
-        for goal in search_goals(graph, target, profile) {
-            goals_at
-                .entry(goal.node)
-                .or_default()
-                .push((target_index, goal));
-        }
-    }
-
-    let longest = |seconds_to: &[f64]| seconds_to.iter().copied().fold(0.0, f64::max);
-    let mut longest_s = longest(&seconds_to);
-    search(
-        graph,
-        &search_starts(graph, source, profile),
-        profile,
-        |_| 0.0,
-        |node, incoming_way, node_duration_s| {
-            for (target_index, goal) in goals_at.get(&node).into_iter().flatten() {
-                let arrival_s = node_duration_s + goal.cost;
-                if arrival_s < seconds_to[*target_index]
-                    && !graph.turn_is_banned(node, incoming_way, goal.way, profile.mode)
-                {
-                    seconds_to[*target_index] = arrival_s;
-                    longest_s = longest(&seconds_to);
-                }
-            }
-            longest_s
-        },
-    );
-    seconds_to
-        .into_iter()
-        .map(|seconds| (seconds < f64::INFINITY).then_some(seconds))
-        .collect()
 }
 
 /// A* shortest path algorithm with haversine heuristic.

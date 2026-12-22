@@ -153,6 +153,8 @@
 <tr><td>GET</td><td><code>/route?from=lat,lon&amp;to=lat,lon</code></td><td>Shortest route with turn-by-turn steps</td></tr>
 <tr><td>GET</td><td><code>/nearest?lat=...&amp;lon=...</code></td><td>Nearest graph node</td></tr>
 <tr><td>GET</td><td><code>/isochrone?lat=...&amp;lon=...&amp;max_seconds=...</code></td><td>Reachability polygon</td></tr>
+<tr><td>GET</td><td><code>/transit/plan?from=lat,lon&amp;to=lat,lon&amp;departure=...</code></td><td>Trips by public transit leaving at a local time</td></tr>
+<tr><td>GET</td><td><code>/transit/feeds</code></td><td>Loaded GTFS feeds, their dates and skipped rows</td></tr>
 <tr><td>POST</td><td><code>/match</code></td><td>Snap a GPS trace to the road network</td></tr>
 <tr><td>POST</td><td><code>/delivery/optimize</code></td><td>Stop ordering over great-circle distances at a fixed 30 km/h, not road distances</td></tr>
 <tr><td>POST</td><td><code>/network/components</code></td><td>Connected components of the graph</td></tr>

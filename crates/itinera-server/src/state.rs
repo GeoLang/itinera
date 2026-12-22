@@ -1,8 +1,11 @@
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use itinera_core::ContractionHierarchy;
 use itinera_graph::{Graph, SpeedProfile, road_class_name};
 use itinera_match::{RoadNetwork, RoadSegment};
+use itinera_transit::TransitNetwork;
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
@@ -19,6 +22,25 @@ pub struct AppState {
     pub road_network: Arc<RoadNetwork>,
     pub routing_permits: Arc<Semaphore>,
     pub network_analysis_permits: Arc<Semaphore>,
+    pub(crate) transit: Option<Arc<TransitLoad>>,
+}
+
+pub(crate) type TransitLoad = OnceLock<Result<TransitNetwork, String>>;
+
+fn feeds_in(directory: &Path) -> Result<Vec<PathBuf>, String> {
+    let unreadable = |error| format!("cannot list {}: {error}", directory.display());
+    let mut feeds = Vec::new();
+    for entry in std::fs::read_dir(directory).map_err(unreadable)? {
+        let path = entry.map_err(unreadable)?.path();
+        if path.extension().is_some_and(|extension| extension == "zip") {
+            feeds.push(path);
+        }
+    }
+    if feeds.is_empty() {
+        return Err(format!("no .zip feed in {}", directory.display()));
+    }
+    feeds.sort();
+    Ok(feeds)
 }
 
 impl AppState {
@@ -34,6 +56,7 @@ impl AppState {
             routing_permits: Arc::new(Semaphore::new(core_count)),
             // network analysis can take seconds, half the cores keep answering routes
             network_analysis_permits: Arc::new(Semaphore::new(core_count.div_ceil(2))),
+            transit: None,
         }
     }
 
@@ -46,6 +69,25 @@ impl AppState {
             );
         }
         self.ch = Some(Arc::new(ch));
+        Ok(self)
+    }
+
+    pub fn with_feeds_loading_from(mut self, directory: &Path) -> Result<Self, String> {
+        let feeds = feeds_in(directory)?;
+        let load = Arc::new(TransitLoad::new());
+        self.transit = Some(load.clone());
+        let graph = self.graph.clone();
+        std::thread::spawn(move || {
+            load.get_or_init(|| {
+                let start = Instant::now();
+                let loaded = TransitNetwork::load(&feeds, &graph).map_err(|e| e.to_string());
+                match &loaded {
+                    Ok(_) => tracing::info!("loaded {feeds:?} in {:.1?}", start.elapsed()),
+                    Err(error) => tracing::error!("transit feeds not loaded: {error}"),
+                }
+                loaded
+            });
+        });
         Ok(self)
     }
 }

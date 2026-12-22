@@ -1,0 +1,342 @@
+use std::sync::Arc;
+
+use axum::extract::{Query, State};
+use axum::http::StatusCode;
+use axum::response::Json;
+use itinera_graph::Coord;
+use itinera_transit::{
+    DEFAULT_MAX_WALK_S, Feed, Journey, Leg, NamedPlace, RideLeg, TransitError, TransitNetwork,
+    TripRequest, WalkLeg, local_time_with_offset, parse_local_time,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::handlers::{ErrorResponse, StepResponse, bad_request, parse_coord, run_with_permit};
+use crate::state::{AppState, TransitLoad};
+
+type Failure = (StatusCode, Json<ErrorResponse>);
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PlanQuery {
+    from: String,
+    to: String,
+    departure: String,
+    max_walk_s: Option<u32>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct FeedsResponse {
+    timezone: Option<String>,
+    load_error: Option<String>,
+    feeds: Vec<FeedResponse>,
+}
+
+#[derive(Debug, Serialize)]
+struct FeedResponse {
+    file: String,
+    publisher: Option<String>,
+    version: Option<String>,
+    agencies: Vec<String>,
+    service_start: String,
+    service_end: String,
+    stops: usize,
+    routes: usize,
+    trips: usize,
+    skipped_rows: SkippedRows,
+    stops_outside_road_network: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct SkippedRows {
+    trip_under_two_stops: usize,
+    pickup_window: usize,
+    route_or_trip_transfer: usize,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct PlanResponse {
+    journeys: Vec<JourneyResponse>,
+}
+
+#[derive(Debug, Serialize)]
+struct JourneyResponse {
+    departure: String,
+    arrival: String,
+    duration_s: i64,
+    rides: usize,
+    walk_s: i64,
+    legs: Vec<LegResponse>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+enum LegResponse {
+    Walk {
+        departure: String,
+        arrival: String,
+        distance_m: f64,
+        from: PlaceResponse,
+        to: PlaceResponse,
+        geometry: Vec<[f64; 2]>,
+        steps: Vec<StepResponse>,
+    },
+    Ride {
+        departure: String,
+        arrival: String,
+        route: RouteResponse,
+        headsign: Option<String>,
+        headway_s: Option<u32>,
+        from: BoardingResponse,
+        to: AlightingResponse,
+        stops_between: Vec<PassedStopResponse>,
+        geometry: Vec<[f64; 2]>,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct PlaceResponse {
+    name: Option<String>,
+    lat: f64,
+    lon: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct BoardingResponse {
+    #[serde(flatten)]
+    place: PlaceResponse,
+    pickup_type: u8,
+}
+
+#[derive(Debug, Serialize)]
+struct AlightingResponse {
+    #[serde(flatten)]
+    place: PlaceResponse,
+    drop_off_type: u8,
+}
+
+#[derive(Debug, Serialize)]
+struct PassedStopResponse {
+    #[serde(flatten)]
+    place: PlaceResponse,
+    arrival: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RouteResponse {
+    short_name: Option<String>,
+    long_name: Option<String>,
+    #[serde(rename = "type")]
+    route_type: u16,
+    color: Option<String>,
+    agency: String,
+}
+
+pub(crate) async fn transit_feeds(
+    State(state): State<AppState>,
+) -> Result<Json<FeedsResponse>, Failure> {
+    let Some(load) = &state.transit else {
+        return Ok(Json(FeedsResponse::default()));
+    };
+    Ok(Json(match load.get().ok_or_else(still_loading)? {
+        Ok(network) => FeedsResponse {
+            timezone: Some(network.time_zone_name().to_string()),
+            load_error: None,
+            feeds: network.feeds().iter().map(FeedResponse::from).collect(),
+        },
+        Err(error) => FeedsResponse {
+            load_error: Some(error.clone()),
+            ..FeedsResponse::default()
+        },
+    }))
+}
+
+pub(crate) async fn transit_plan(
+    State(state): State<AppState>,
+    Query(params): Query<PlanQuery>,
+) -> Result<Json<PlanResponse>, Failure> {
+    ::metrics::counter!("itinera_transit_plan_requests").increment(1);
+    let load = state
+        .transit
+        .clone()
+        .ok_or_else(|| bad_request("no transit feed is loaded".to_string()))?;
+    loaded_network(&load)?;
+    let request = TripRequest {
+        from: parse_coord(&params.from).map_err(bad_request)?,
+        to: parse_coord(&params.to).map_err(bad_request)?,
+        departure: parse_local_time(&params.departure).map_err(bad_request)?,
+        max_walk_s: params.max_walk_s.unwrap_or(DEFAULT_MAX_WALK_S),
+    };
+
+    let graph = state.graph.clone();
+    let journeys = run_with_permit(&state.routing_permits, move || {
+        loaded_network(&load)?
+            .plan(&graph, &request)
+            .map_err(|error| {
+                let status = match error {
+                    TransitError::NoJourney => StatusCode::NOT_FOUND,
+                    TransitError::OutsideRoadNetwork(_)
+                    | TransitError::WalkTooLong { .. }
+                    | TransitError::OutsideServiceDates { .. } => StatusCode::BAD_REQUEST,
+                };
+                failure(status, error.to_string())
+            })
+    })
+    .await?;
+
+    Ok(Json(PlanResponse {
+        journeys: journeys.iter().map(JourneyResponse::from).collect(),
+    }))
+}
+
+fn failure(status: StatusCode, error: String) -> Failure {
+    (status, Json(ErrorResponse { error }))
+}
+
+fn still_loading() -> Failure {
+    failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the transit feeds are still loading".to_string(),
+    )
+}
+
+fn loaded_network(load: &Arc<TransitLoad>) -> Result<&TransitNetwork, Failure> {
+    load.get()
+        .ok_or_else(still_loading)?
+        .as_ref()
+        .map_err(|error| {
+            failure(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("the transit feeds could not be loaded: {error}"),
+            )
+        })
+}
+
+impl From<&Feed> for FeedResponse {
+    fn from(feed: &Feed) -> Self {
+        Self {
+            file: feed.file.clone(),
+            publisher: feed.publisher.clone(),
+            version: feed.version.clone(),
+            agencies: feed.agencies.clone(),
+            service_start: feed.service_start.to_string(),
+            service_end: feed.service_end.to_string(),
+            stops: feed.stops,
+            routes: feed.routes,
+            trips: feed.trips,
+            skipped_rows: SkippedRows {
+                trip_under_two_stops: feed.skipped_trips_under_two_stops,
+                pickup_window: feed.skipped_pickup_window_rows,
+                route_or_trip_transfer: feed.skipped_route_or_trip_transfers,
+            },
+            stops_outside_road_network: feed.stops_outside_road_network,
+        }
+    }
+}
+
+impl From<&Journey> for JourneyResponse {
+    fn from(journey: &Journey) -> Self {
+        Self {
+            departure: local_time_with_offset(&journey.departure),
+            arrival: local_time_with_offset(&journey.arrival),
+            duration_s: journey.duration_s(),
+            rides: journey.ride_count(),
+            walk_s: journey.walk_s(),
+            legs: journey.legs.iter().map(LegResponse::from).collect(),
+        }
+    }
+}
+
+impl From<&Leg> for LegResponse {
+    fn from(leg: &Leg) -> Self {
+        match leg {
+            Leg::Walk(walk) => walk.into(),
+            Leg::Ride(ride) => ride.into(),
+        }
+    }
+}
+
+impl From<&WalkLeg> for LegResponse {
+    fn from(walk: &WalkLeg) -> Self {
+        Self::Walk {
+            departure: local_time_with_offset(&walk.departure),
+            arrival: local_time_with_offset(&walk.arrival),
+            distance_m: walk.distance_m,
+            from: (&walk.from).into(),
+            to: (&walk.to).into(),
+            geometry: positions(&walk.geometry),
+            steps: walk.steps.iter().map(StepResponse::from).collect(),
+        }
+    }
+}
+
+impl From<&RideLeg> for LegResponse {
+    fn from(ride: &RideLeg) -> Self {
+        Self::Ride {
+            departure: local_time_with_offset(&ride.departure),
+            arrival: local_time_with_offset(&ride.arrival),
+            route: RouteResponse {
+                short_name: ride.route.short_name.clone(),
+                long_name: ride.route.long_name.clone(),
+                route_type: ride.route.route_type,
+                color: ride.route.color.clone(),
+                agency: ride.route.agency.clone(),
+            },
+            headsign: ride.headsign.as_deref().map(str::to_string),
+            headway_s: ride.headway_s,
+            from: BoardingResponse {
+                place: (&ride.from).into(),
+                pickup_type: ride.pickup_type,
+            },
+            to: AlightingResponse {
+                place: (&ride.to).into(),
+                drop_off_type: ride.drop_off_type,
+            },
+            stops_between: ride
+                .stops_between
+                .iter()
+                .map(|stop| PassedStopResponse {
+                    place: (&stop.place).into(),
+                    arrival: local_time_with_offset(&stop.arrival),
+                })
+                .collect(),
+            geometry: positions(&ride.geometry),
+        }
+    }
+}
+
+impl From<&NamedPlace> for PlaceResponse {
+    fn from(place: &NamedPlace) -> Self {
+        Self {
+            name: place.name.clone(),
+            lat: place.coord.lat,
+            lon: place.coord.lon,
+        }
+    }
+}
+
+fn positions(line: &[Coord]) -> Vec<[f64; 2]> {
+    line.iter().map(|coord| [coord.lat, coord.lon]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use itinera_graph::{Graph, SpeedProfile};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn transit_answers_503_until_the_feeds_are_loaded() {
+        let mut state = AppState::new(Graph::build(Vec::new(), Vec::new()), SpeedProfile::car());
+        state.transit = Some(Arc::new(TransitLoad::new()));
+
+        for uri in [
+            "/transit/feeds",
+            "/transit/plan?from=0,0&to=0,1&departure=2026-12-22T08:00",
+        ] {
+            let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let response = crate::router(state.clone()).oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{uri}");
+        }
+    }
+}

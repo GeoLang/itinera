@@ -11,6 +11,7 @@ mod maneuver;
 pub mod network_analysis;
 mod route;
 mod search_end;
+mod travel_time_targets;
 pub mod vrp;
 
 pub use astar::astar;
@@ -20,3 +21,4 @@ pub use error::RoutingError;
 pub use isochrone::{DEFAULT_CONCAVITY, isochrone};
 pub use maneuver::detect_maneuver;
 pub use route::{Route, RouteStep, StepManeuver, route_from_edges};
+pub use travel_time_targets::TravelTimeTargets;

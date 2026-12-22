@@ -10,8 +10,8 @@ use std::collections::{HashMap, VecDeque};
 
 use itinera_graph::{Graph, NodeId, RoadPoint, SpeedProfile};
 
-use crate::astar::travel_times;
 use crate::error::RoutingError;
+use crate::travel_time_targets::TravelTimeTargets;
 
 /// Result of connected component analysis.
 #[derive(Debug, Clone)]
@@ -104,18 +104,16 @@ pub fn od_matrix(
     destinations: &[RoadPoint],
     profile: &SpeedProfile,
 ) -> Vec<OdEntry> {
+    let targets = TravelTimeTargets::new(graph, destinations.to_vec(), profile);
     let mut results = Vec::new();
 
     for (origin_index, origin) in origins.iter().enumerate() {
-        let costs = travel_times(graph, origin, destinations, profile);
-        for (destination_index, cost) in costs.into_iter().enumerate() {
-            if let Some(cost) = cost {
-                results.push(OdEntry {
-                    origin_index,
-                    destination_index,
-                    cost,
-                });
-            }
+        for (destination_index, cost) in targets.seconds_within(graph, origin, f64::INFINITY) {
+            results.push(OdEntry {
+                origin_index,
+                destination_index,
+                cost,
+            });
         }
     }
 
@@ -131,13 +129,13 @@ pub fn closest_facility(
     facilities: &[RoadPoint],
     profile: &SpeedProfile,
 ) -> Vec<ClosestFacility> {
+    let targets = TravelTimeTargets::new(graph, facilities.to_vec(), profile);
     let mut results = Vec::with_capacity(demand_points.len());
 
     for (demand_index, demand_point) in demand_points.iter().enumerate() {
-        let closest = travel_times(graph, demand_point, facilities, profile)
+        let closest = targets
+            .seconds_within(graph, demand_point, f64::INFINITY)
             .into_iter()
-            .enumerate()
-            .filter_map(|(facility_index, cost)| Some((facility_index, cost?)))
             .min_by(|(_, left), (_, right)| left.total_cmp(right));
 
         if let Some((facility_index, cost)) = closest {

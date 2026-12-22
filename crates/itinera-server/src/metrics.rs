@@ -36,6 +36,10 @@ pub fn install() {
         "itinera_network_betweenness_requests",
         "Betweenness centrality requests"
     );
+    metrics::describe_counter!(
+        "itinera_transit_plan_requests",
+        "Public transit trip requests"
+    );
     metrics::describe_histogram!(
         "itinera_route_duration_seconds",
         "Route calculation duration in seconds"

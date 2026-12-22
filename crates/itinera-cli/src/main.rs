@@ -43,6 +43,9 @@ enum Commands {
         /// Path to CH file (optional, enables fast CH queries)
         #[arg(short, long)]
         ch: Option<String>,
+        /// Directory with GTFS zip files (optional, enables public transit)
+        #[arg(long)]
+        gtfs: Option<std::path::PathBuf>,
         /// Routing profile: car, bicycle, pedestrian, truck
         #[arg(short, long, default_value = "car")]
         profile: String,
@@ -150,6 +153,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             bind,
             graph: graph_path,
             ch: ch_path,
+            gtfs,
             profile: profile_name,
         } => {
             itinera_server::init_tracing();
@@ -172,6 +176,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let ch = itinera_core::ContractionHierarchy::from_bytes(&ch_data)?;
                 println!("CH loaded: {} edges", ch.graph.num_edges());
                 state = state.with_ch(ch)?;
+            }
+
+            if let Some(directory) = gtfs {
+                state = state.with_feeds_loading_from(&directory)?;
             }
 
             let app = itinera_server::router(state);

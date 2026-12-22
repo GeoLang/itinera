@@ -1,0 +1,189 @@
+#[path = "../../itinera-transit/tests/fixture/mod.rs"]
+mod fixture;
+
+use std::path::Path;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use fixture::{FeedText, at, straight_road};
+use http_body_util::BodyExt;
+use itinera_graph::SpeedProfile;
+use itinera_server::{AppState, router};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+fn state() -> AppState {
+    AppState::new(straight_road(), SpeedProfile::car())
+}
+
+async fn get(state: &AppState, uri: &str) -> (StatusCode, Value) {
+    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
+    let response = router(state.clone()).oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    let body = serde_json::from_str(&text).unwrap_or(Value::String(text));
+    (status, body)
+}
+
+async fn state_with_feeds(directory: &Path) -> AppState {
+    let state = state().with_feeds_loading_from(directory).unwrap();
+    while get(&state, "/transit/feeds").await.0 == StatusCode::SERVICE_UNAVAILABLE {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    state
+}
+
+fn plan_uri(from_m: f64, to_m: f64, rest: &str) -> String {
+    let (from, to) = (at(from_m, 0.0), at(to_m, 0.0));
+    format!(
+        "/transit/plan?from={},{:.12}&to={},{:.12}{rest}",
+        from.lat, from.lon, to.lat, to.lon
+    )
+}
+
+#[tokio::test]
+async fn a_plan_has_timed_legs_with_the_route_and_the_line() {
+    let directory = tempfile::tempdir().unwrap();
+    FeedText::standard().write_zip(directory.path(), "equator.zip");
+    let state = state_with_feeds(directory.path()).await;
+
+    let uri = plan_uri(0.0, 15_000.0, "&departure=2026-12-22T07:55");
+    let (status, body) = get(&state, &uri).await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let journey = &body["journeys"][0];
+    assert_eq!(journey["departure"], "2026-12-22T08:00:00-05:00");
+    assert_eq!(journey["arrival"], "2026-12-22T08:34:00-05:00");
+    assert_eq!(journey["duration_s"], 2040);
+    assert_eq!(journey["rides"], 2);
+    assert_eq!(journey["walk_s"], 180);
+    let ride = &journey["legs"][0];
+    assert_eq!(ride["kind"], "ride");
+    assert_eq!(
+        ride["route"],
+        json!({
+            "short_name": "1", "long_name": "West", "type": 3,
+            "color": "DA251D", "agency": "Equator Transit"
+        })
+    );
+    assert_eq!(ride["headsign"], "Route 1 headsign");
+    assert_eq!(ride["headway_s"], Value::Null);
+    assert_eq!(ride["from"]["name"], "A Street");
+    assert_eq!(ride["from"]["pickup_type"], 0);
+    assert_eq!(ride["to"]["drop_off_type"], 0);
+    assert_eq!(ride["stops_between"][0]["name"], "B Street");
+    assert_eq!(
+        ride["stops_between"][0]["arrival"],
+        "2026-12-22T08:10:00-05:00"
+    );
+    assert_eq!(ride["geometry"].as_array().unwrap().len(), 3);
+    let walk = &journey["legs"][1];
+    assert_eq!(walk["kind"], "walk");
+    assert_eq!(walk["from"]["name"], "C Street");
+    assert!((walk["distance_m"].as_f64().unwrap() - 250.0).abs() < 0.01);
+    assert_eq!(walk["steps"][0]["maneuver"], "Depart");
+    assert_eq!(body["journeys"][1]["rides"], 1);
+
+    let (_, feeds) = get(&state, "/transit/feeds").await;
+    assert_eq!(
+        feeds,
+        json!({
+            "timezone": "America/Toronto",
+            "load_error": null,
+            "feeds": [{
+                "file": "equator.zip", "publisher": "Equator Transit", "version": "v1",
+                "agencies": ["Equator Transit"],
+                "service_start": "2026-12-20", "service_end": "2027-01-02",
+                "stops": 5, "routes": 3, "trips": 8,
+                "skipped_rows": {
+                    "trip_under_two_stops": 0, "pickup_window": 0, "route_or_trip_transfer": 0
+                },
+                "stops_outside_road_network": 0
+            }]
+        })
+    );
+}
+
+#[tokio::test]
+async fn requests_that_cannot_be_planned_have_their_reason() {
+    let directory = tempfile::tempdir().unwrap();
+    FeedText::standard().write_zip(directory.path(), "equator.zip");
+    let state = state_with_feeds(directory.path()).await;
+
+    let cases = [
+        ("", StatusCode::BAD_REQUEST, "departure"),
+        (
+            "&departure=2026-12-22T07:55-05:00",
+            StatusCode::BAD_REQUEST,
+            "offset",
+        ),
+        (
+            "&departure=2027-02-01T07:55",
+            StatusCode::BAD_REQUEST,
+            "2027-01-02",
+        ),
+        (
+            "&departure=2026-12-22T07:55&max_walk_s=1801",
+            StatusCode::BAD_REQUEST,
+            "1800",
+        ),
+        (
+            "&departure=2026-12-25T23:55",
+            StatusCode::NOT_FOUND,
+            "no trip",
+        ),
+    ];
+    for (rest, expected_status, expected_text) in cases {
+        let (status, body) = get(&state, &plan_uri(0.0, 15_000.0, rest)).await;
+        assert_eq!(status, expected_status, "{body}");
+        assert!(body.to_string().contains(expected_text), "{body}");
+    }
+    let far_away = "/transit/plan?from=45,45&to=0,0&departure=2026-12-22T07:55";
+    let (status, body) = get(&state, far_away).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.to_string().contains("outside the loaded road network"));
+}
+
+#[tokio::test]
+async fn without_a_feed_there_are_no_feeds_and_no_plans() {
+    let (status, feeds) = get(&state(), "/transit/feeds").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        feeds,
+        json!({"timezone": null, "load_error": null, "feeds": []})
+    );
+
+    let uri = plan_uri(0.0, 15_000.0, "&departure=2026-12-22T07:55");
+    let (status, body) = get(&state(), &uri).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("no transit feed"));
+}
+
+#[tokio::test]
+async fn a_feed_that_does_not_load_is_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut feed = FeedText::standard();
+    feed.remove("trips.txt");
+    feed.write_zip(directory.path(), "broken.zip");
+    let state = state_with_feeds(directory.path()).await;
+
+    let (_, feeds) = get(&state, "/transit/feeds").await;
+    assert_eq!(feeds["load_error"], "broken.zip: trips.txt is missing");
+
+    let uri = plan_uri(0.0, 15_000.0, "&departure=2026-12-22T07:55");
+    let (status, body) = get(&state, &uri).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(body.to_string().contains("trips.txt"));
+}
+
+#[test]
+fn a_feed_directory_without_a_zip_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let empty = state().with_feeds_loading_from(directory.path());
+    assert!(empty.err().unwrap().contains("no .zip feed"));
+
+    let missing = state().with_feeds_loading_from(&directory.path().join("gone"));
+    assert!(missing.err().unwrap().contains("gone"));
+}

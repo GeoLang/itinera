@@ -1,0 +1,23 @@
+[package]
+name = "itinera-transit"
+description = "GTFS timetables and trip planning by public transit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+itinera-core = { workspace = true }
+itinera-graph = { workspace = true }
+thiserror = { workspace = true }
+csv = "1.4"
+jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }
+zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bench]]
+name = "plan"
+harness = false

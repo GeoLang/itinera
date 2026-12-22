@@ -1,0 +1,740 @@
+mod fixture;
+
+use fixture::{FeedText, at, straight_road};
+use itinera_graph::Coord;
+use itinera_transit::{
+    DEFAULT_MAX_WALK_S, FeedError, Journey, Leg, RideLeg, TransitError, TransitNetwork,
+    TripRequest, local_time_with_offset, parse_local_time,
+};
+
+fn feed_without_trips() -> FeedText {
+    let mut feed = FeedText::standard();
+    feed.set("trips.txt", "route_id,service_id,trip_id,trip_headsign");
+    feed.set(
+        "stop_times.txt",
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence",
+    );
+    feed
+}
+
+fn load(feeds: &[&FeedText]) -> Result<TransitNetwork, FeedError> {
+    let directory = tempfile::tempdir().unwrap();
+    let paths: Vec<_> = feeds
+        .iter()
+        .enumerate()
+        .map(|(index, feed)| feed.write_zip(directory.path(), &format!("feed-{index}.zip")))
+        .collect();
+    TransitNetwork::load(&paths, &straight_road())
+}
+
+fn plan_within(
+    network: &TransitNetwork,
+    from_m: f64,
+    to_m: f64,
+    departure: &str,
+    max_walk_s: u32,
+) -> Result<Vec<Journey>, TransitError> {
+    network.plan(
+        &straight_road(),
+        &TripRequest {
+            from: at(from_m, 0.0),
+            to: at(to_m, 0.0),
+            departure: parse_local_time(departure).unwrap(),
+            max_walk_s,
+        },
+    )
+}
+
+fn plan(network: &TransitNetwork, from_m: f64, to_m: f64, departure: &str) -> Vec<Journey> {
+    plan_within(network, from_m, to_m, departure, DEFAULT_MAX_WALK_S).unwrap()
+}
+
+fn rides(journey: &Journey) -> Vec<&RideLeg> {
+    journey
+        .legs
+        .iter()
+        .filter_map(|leg| match leg {
+            Leg::Ride(ride) => Some(ride),
+            Leg::Walk(_) => None,
+        })
+        .collect()
+}
+
+fn summary(journeys: &[Journey]) -> Vec<String> {
+    journeys
+        .iter()
+        .map(|journey| {
+            format!(
+                "{} to {}, {} rides",
+                journey.departure.strftime("%H:%M:%S"),
+                journey.arrival.strftime("%H:%M:%S"),
+                journey.ride_count()
+            )
+        })
+        .collect()
+}
+
+fn full_time(journeys: &[Journey]) -> String {
+    let departure = &rides(&journeys[0])[0].departure;
+    local_time_with_offset(departure)
+}
+
+fn no_journey(result: &Result<Vec<Journey>, TransitError>) -> bool {
+    matches!(result, Err(TransitError::NoJourney))
+}
+
+#[test]
+fn a_change_with_a_walk_arrives_before_the_direct_bus() {
+    let network = load(&[&FeedText::standard()]).unwrap();
+
+    let journeys = plan(&network, 0.0, 15_000.0, "2026-12-22T07:55");
+
+    assert_eq!(
+        summary(&journeys),
+        [
+            "08:00:00 to 08:34:00, 2 rides",
+            "08:05:00 to 08:50:00, 1 rides"
+        ]
+    );
+    let [Leg::Ride(first), Leg::Walk(walk), Leg::Ride(second)] = journeys[0].legs.as_slice() else {
+        panic!("{:?}", journeys[0].legs);
+    };
+    assert_eq!(first.to.name.as_deref(), Some("C Street"));
+    assert_eq!(
+        first.stops_between[0].place.name.as_deref(),
+        Some("B Street")
+    );
+    assert_eq!(first.route.color.as_deref(), Some("DA251D"));
+    assert_eq!(first.headsign.as_deref(), Some("Route 1 headsign"));
+    assert_eq!(walk.arrival.strftime("%H:%M:%S").to_string(), "08:23:00");
+    assert!((walk.distance_m - 250.0).abs() < 0.01);
+    assert_eq!(
+        second.departure.strftime("%H:%M:%S").to_string(),
+        "08:24:00"
+    );
+}
+
+#[test]
+fn the_first_walk_starts_just_in_time_for_the_bus() {
+    let network = load(&[&FeedText::standard()]).unwrap();
+
+    let journeys = plan(&network, 250.0, 10_000.0, "2026-12-22T07:50");
+
+    assert_eq!(summary(&journeys), ["07:57:00 to 08:20:00, 1 rides"]);
+    let Leg::Walk(walk) = &journeys[0].legs[0] else {
+        panic!("{:?}", journeys[0].legs);
+    };
+    assert!((walk.distance_m - 250.0).abs() < 0.01);
+    assert_eq!(walk.steps[0].name.as_deref(), Some("Equator Road"));
+}
+
+#[test]
+fn a_direct_walk_is_a_journey_without_rides() {
+    let network = load(&[&FeedText::standard()]).unwrap();
+
+    let journeys = plan(&network, 0.0, 1_000.0, "2026-12-22T07:00");
+    assert_eq!(summary(&journeys), ["07:00:00 to 07:12:00, 0 rides"]);
+
+    let shorter = plan_within(&network, 0.0, 1_000.0, "2026-12-22T07:00", 600);
+    assert!(no_journey(&shorter));
+}
+
+#[test]
+fn the_way_from_a_stop_to_its_road_counts_as_walking() {
+    let mut feed = FeedText::standard();
+    feed.set(
+        "stops.txt",
+        &format!(
+            "stop_id,stop_name,stop_lat,stop_lon\nA,A,{:.12},0\nB,B,0,{:.12}\nC,C,0,{:.12}\nD,D,0,0.1\nE,E,0,0.14",
+            at(0.0, 250.0).lat,
+            at(5_000.0, 0.0).lon,
+            at(10_000.0, 0.0).lon
+        ),
+    );
+    let network = load(&[&feed]).unwrap();
+
+    let journeys = plan(&network, 250.0, 10_000.0, "2026-12-22T07:50");
+
+    assert_eq!(summary(&journeys), ["07:54:00 to 08:20:00, 1 rides"]);
+}
+
+#[test]
+fn walks_between_stops_are_one_hop() {
+    let mut feed = feed_without_trips();
+    feed.set_stops(&[
+        ("O", 0.0),
+        ("P", 5_000.0),
+        ("Q", 5_400.0),
+        ("R", 6_100.0),
+        ("S", 15_000.0),
+    ]);
+    feed.add_trip("1", &[("O", "07:50:00"), ("P", "08:00:00")]);
+    feed.add_trip("3", &[("O", "07:50:00"), ("Q", "08:06:00")]);
+    feed.add_trip("2", &[("R", "08:16:00"), ("S", "08:30:00")]);
+    let network = load(&[&feed]).unwrap();
+
+    let journeys = plan(&network, 0.0, 15_000.0, "2026-12-22T07:45");
+
+    assert_eq!(summary(&journeys), ["07:50:00 to 08:30:00, 2 rides"]);
+    let Leg::Walk(walk) = &journeys[0].legs[1] else {
+        panic!("{:?}", journeys[0].legs);
+    };
+    assert_eq!(walk.from.name.as_deref(), Some("Q Street"));
+    // 700 m at 0.72 s per metre after 08:06
+    assert_eq!(walk.arrival.strftime("%H:%M:%S").to_string(), "08:14:24");
+}
+
+#[test]
+fn a_change_happens_where_the_walk_is_shortest() {
+    let mut feed = feed_without_trips();
+    feed.set_stops(&[("A", 0.0), ("B", 5_000.0), ("C", 5_400.0), ("E", 15_000.0)]);
+    feed.add_trip(
+        "1",
+        &[("A", "08:00:00"), ("B", "08:10:00"), ("C", "08:11:00")],
+    );
+    feed.add_trip(
+        "2",
+        &[("B", "08:30:00"), ("C", "08:31:00"), ("E", "08:50:00")],
+    );
+    feed.add_trip("3", &[("C", "08:10:00"), ("B", "08:12:00")]);
+    let network = load(&[&feed]).unwrap();
+
+    let from_the_west = plan(&network, 0.0, 15_000.0, "2026-12-22T07:55");
+    let near_the_second_stop = plan(&network, 5_300.0, 15_000.0, "2026-12-22T08:15");
+
+    assert!(
+        from_the_west[0]
+            .legs
+            .iter()
+            .all(|leg| matches!(leg, Leg::Ride(_)))
+    );
+    assert_eq!(
+        summary(&near_the_second_stop),
+        ["08:29:48 to 08:50:00, 1 rides"]
+    );
+}
+
+#[test]
+fn a_faster_later_trip_is_found_behind_a_slower_one() {
+    let mut feed = feed_without_trips();
+    feed.add_trip("1", &[("A", "08:00:00"), ("C", "08:30:00")]);
+    feed.add_trip("1", &[("A", "08:05:00"), ("C", "08:20:00")]);
+    let network = load(&[&feed]).unwrap();
+
+    let journeys = plan(&network, 0.0, 10_000.0, "2026-12-22T07:58");
+
+    assert_eq!(summary(&journeys), ["08:05:00 to 08:20:00, 1 rides"]);
+}
+
+const MONDAYS: &str =
+    "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+mondays,1,0,0,0,0,0,0,20261220,20270102";
+
+#[test]
+fn a_trip_after_midnight_belongs_to_the_day_before() {
+    let mut feed = feed_without_trips();
+    feed.set("calendar.txt", MONDAYS);
+    feed.add_trip_on("mondays", "1", &[("A", "25:10:00"), ("C", "25:30:00")]);
+    let network = load(&[&feed]).unwrap();
+
+    let tuesday = plan(&network, 0.0, 10_000.0, "2026-12-22T01:00");
+    assert_eq!(full_time(&tuesday), "2026-12-22T01:10:00-05:00");
+
+    let monday = plan_within(&network, 0.0, 10_000.0, "2026-12-21T01:00", 900);
+    assert!(no_journey(&monday));
+}
+
+#[test]
+fn times_count_from_twelve_hours_before_noon_when_clocks_change() {
+    let mut feed = feed_without_trips();
+    feed.set(
+        "calendar.txt",
+        "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+sundays,0,0,0,0,0,0,1,20270301,20271130",
+    );
+    feed.add_trip_on("sundays", "1", &[("A", "00:25:00"), ("C", "00:45:00")]);
+    feed.add_trip_on("sundays", "1", &[("A", "01:30:00"), ("C", "01:50:00")]);
+    feed.add_trip_on("sundays", "1", &[("A", "08:00:00"), ("C", "08:20:00")]);
+    let network = load(&[&feed]).unwrap();
+
+    let first_after = |departure: &str| full_time(&plan(&network, 0.0, 10_000.0, departure));
+
+    assert_eq!(first_after("2027-03-14T00:00"), "2027-03-14T00:30:00-05:00");
+    assert_eq!(first_after("2027-03-14T07:00"), "2027-03-14T08:00:00-04:00");
+    // 01:20 occurs twice on this day, first at -04:00 and an hour later at -05:00
+    assert_eq!(first_after("2027-11-07T01:20"), "2027-11-07T01:25:00-04:00");
+    assert_eq!(first_after("2027-11-07T01:26"), "2027-11-07T01:30:00-05:00");
+}
+
+#[test]
+fn calendar_dates_replace_the_weekday_service_on_a_holiday() {
+    let mut feed = feed_without_trips();
+    feed.set(
+        "calendar.txt",
+        "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date
+weekdays,1,1,1,1,1,0,0,20261220,20270102
+sundays,0,0,0,0,0,0,1,20261220,20270102",
+    );
+    feed.set(
+        "calendar_dates.txt",
+        "service_id,date,exception_type\nweekdays,20261225,2\nsundays,20261225,1",
+    );
+    feed.add_trip("1", &[("A", "08:00:00"), ("C", "08:20:00")]);
+    feed.add_trip_on("sundays", "1", &[("A", "09:00:00"), ("C", "09:20:00")]);
+    let network = load(&[&feed]).unwrap();
+
+    let first_on = |date: &str| full_time(&plan(&network, 0.0, 10_000.0, &format!("{date}T06:00")));
+
+    assert_eq!(first_on("2026-12-24"), "2026-12-24T08:00:00-05:00");
+    assert_eq!(first_on("2026-12-25"), "2026-12-25T09:00:00-05:00");
+    assert_eq!(first_on("2026-12-27"), "2026-12-27T09:00:00-05:00");
+}
+
+#[test]
+fn a_feed_with_only_calendar_dates_has_service_on_those_dates() {
+    let mut feed = FeedText::standard();
+    feed.remove("calendar.txt");
+    feed.set(
+        "calendar_dates.txt",
+        "service_id,date,exception_type\nweekdays,20261222,1\nweekdays,20261224,1",
+    );
+    let network = load(&[&feed]).unwrap();
+
+    let journeys = plan(&network, 0.0, 10_000.0, "2026-12-22T07:00");
+    assert_eq!(full_time(&journeys), "2026-12-22T08:00:00-05:00");
+    let day_between = plan_within(&network, 0.0, 10_000.0, "2026-12-23T00:00", 900);
+    assert!(no_journey(&day_between));
+}
+
+#[test]
+fn a_date_outside_the_feed_is_refused_with_its_dates() {
+    let network = load(&[&FeedText::standard()]).unwrap();
+
+    let error = plan_within(&network, 0.0, 10_000.0, "2027-02-01T08:00", 900).unwrap_err();
+
+    let message = error.to_string();
+    for date in ["2027-02-01", "2026-12-20", "2027-01-02"] {
+        assert!(message.contains(date), "{message}");
+    }
+}
+
+#[test]
+fn an_empty_time_is_filled_by_distance() {
+    let mut feed = feed_without_trips();
+    feed.set_stops(&[("A", 0.0), ("M", 1_000.0), ("C", 3_000.0)]);
+    feed.add_trip("1", &[("A", "08:00:00"), ("M", ""), ("C", "08:06:00")]);
+    let network = load(&[&feed]).unwrap();
+
+    let journeys = plan(&network, 1_000.0, 3_000.0, "2026-12-22T07:55");
+
+    assert_eq!(summary(&journeys)[0], "08:02:00 to 08:06:00, 1 rides");
+}
+
+#[test]
+fn a_frequency_becomes_one_trip_per_headway() {
+    let mut feed = feed_without_trips();
+    let trip = feed.add_trip("1", &[("A", "10:00:00"), ("C", "10:20:00")]);
+    feed.set(
+        "frequencies.txt",
+        &format!("trip_id,start_time,end_time,headway_secs\n{trip},06:00:00,07:00:00,900"),
+    );
+    let network = load(&[&feed]).unwrap();
+
+    for (departure, expected) in [
+        ("05:00", "2026-12-22T06:00:00-05:00"),
+        ("06:01", "2026-12-22T06:15:00-05:00"),
+        ("06:16", "2026-12-22T06:30:00-05:00"),
+        ("06:31", "2026-12-22T06:45:00-05:00"),
+        ("06:46", "2026-12-23T06:00:00-05:00"),
+    ] {
+        let journeys = plan(&network, 0.0, 10_000.0, &format!("2026-12-22T{departure}"));
+        assert_eq!(full_time(&journeys), expected);
+        assert_eq!(rides(&journeys[0])[0].headway_s, Some(900));
+    }
+}
+
+#[test]
+fn boarding_and_alighting_bans_are_kept() {
+    let trip_with_rules = |rules: [&str; 3]| {
+        let mut feed = feed_without_trips();
+        feed.set("trips.txt", "route_id,service_id,trip_id\n1,weekdays,t");
+        feed.set(
+            "stop_times.txt",
+            &format!(
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type
+t,08:00:00,08:00:00,A,1,{}
+t,08:10:00,08:10:00,B,2,{}
+t,08:20:00,08:20:00,C,3,{}",
+                rules[0], rules[1], rules[2]
+            ),
+        );
+        load(&[&feed]).unwrap()
+    };
+    let departure = "2026-12-22T07:00";
+
+    let no_pickup = trip_with_rules(["0,0", "1,0", "0,0"]);
+    assert!(no_journey(&plan_within(
+        &no_pickup, 5_000.0, 10_000.0, departure, 900
+    )));
+    assert_eq!(plan(&no_pickup, 0.0, 10_000.0, departure).len(), 1);
+
+    let no_drop_off = trip_with_rules(["0,0", "0,0", "0,1"]);
+    assert!(no_journey(&plan_within(
+        &no_drop_off,
+        0.0,
+        10_000.0,
+        departure,
+        900
+    )));
+    assert_eq!(plan(&no_drop_off, 0.0, 5_000.0, departure).len(), 1);
+
+    let by_phone = trip_with_rules(["2,0", "0,0", "0,3"]);
+    let journeys = plan(&by_phone, 0.0, 10_000.0, departure);
+    let ride = rides(&journeys[0])[0];
+    assert_eq!((ride.pickup_type, ride.drop_off_type), (2, 3));
+}
+
+#[test]
+fn transfers_change_the_walk_between_two_stops() {
+    let arrivals = |transfer: &str| {
+        let mut feed = FeedText::standard();
+        feed.set(
+            "transfers.txt",
+            &format!("from_stop_id,to_stop_id,transfer_type,min_transfer_time\n{transfer}"),
+        );
+        let network = load(&[&feed]).unwrap();
+        summary(&plan(&network, 0.0, 15_000.0, "2026-12-22T07:55"))
+    };
+    let slow_bus = "08:05:00 to 08:50:00, 1 rides";
+
+    assert_eq!(
+        arrivals("C,D,1,"),
+        ["08:00:00 to 08:33:00, 2 rides", slow_bus]
+    );
+    assert_eq!(
+        arrivals("C,D,2,300"),
+        ["08:00:00 to 08:42:00, 2 rides", slow_bus]
+    );
+    assert_eq!(arrivals("C,D,3,"), [slow_bus]);
+}
+
+#[test]
+fn rows_with_a_pickup_window_and_trips_with_one_stop_are_skipped_and_counted() {
+    let mut feed = FeedText::standard();
+    feed.set(
+        "trips.txt",
+        "route_id,service_id,trip_id\n1,weekdays,t\n1,weekdays,on-demand",
+    );
+    feed.set(
+        "stop_times.txt",
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence,start_pickup_drop_off_window,end_pickup_drop_off_window
+t,08:00:00,08:00:00,A,1,,
+t,08:20:00,08:20:00,C,2,,
+on-demand,07:00:00,07:00:00,A,1,,
+on-demand,,,,2,07:00:00,19:00:00",
+    );
+    let network = load(&[&feed]).unwrap();
+
+    assert_eq!(network.feeds()[0].skipped_pickup_window_rows, 1);
+    assert_eq!(network.feeds()[0].skipped_trips_under_two_stops, 1);
+    let journeys = plan(&network, 0.0, 10_000.0, "2026-12-22T06:55");
+    assert_eq!(summary(&journeys), ["08:00:00 to 08:20:00, 1 rides"]);
+}
+
+#[test]
+fn transfers_limited_to_a_route_are_skipped_and_counted() {
+    let mut feed = FeedText::standard();
+    feed.set(
+        "transfers.txt",
+        "from_stop_id,to_stop_id,transfer_type,from_route_id\nC,D,3,1\nC,D,0,",
+    );
+    let network = load(&[&feed]).unwrap();
+
+    assert_eq!(network.feeds()[0].skipped_route_or_trip_transfers, 1);
+    let journeys = plan(&network, 0.0, 15_000.0, "2026-12-22T07:55");
+    assert_eq!(summary(&journeys)[0], "08:00:00 to 08:34:00, 2 rides");
+}
+
+fn feed_with_platforms_of_one_station() -> FeedText {
+    let mut feed = FeedText::standard();
+    feed.set(
+        "stops.txt",
+        &format!(
+            "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station
+A,A,0,0,,
+B,B,0,{:.12},0,
+C,C,0,{:.12},0,S
+D,D,0,{:.12},0,S
+E,E,0,{:.12},0,
+S,Station,0,0.09,1,",
+            at(5_000.0, 0.0).lon,
+            at(10_000.0, 0.0).lon,
+            at(10_250.0, 0.0).lon,
+            at(15_000.0, 0.0).lon
+        ),
+    );
+    feed
+}
+
+#[test]
+fn platforms_of_one_station_are_two_minutes_apart() {
+    let network = load(&[&feed_with_platforms_of_one_station()]).unwrap();
+
+    let journeys = plan(&network, 0.0, 15_000.0, "2026-12-22T07:55");
+
+    // C at 08:20, 120 s of walking and 60 s for the change
+    assert_eq!(summary(&journeys)[0], "08:00:00 to 08:33:00, 2 rides");
+}
+
+#[test]
+fn a_transfer_between_platforms_replaces_one_for_their_station() {
+    let mut feed = feed_with_platforms_of_one_station();
+    feed.set(
+        "transfers.txt",
+        "from_stop_id,to_stop_id,transfer_type,min_transfer_time\nC,D,1,\nS,S,2,600",
+    );
+    let network = load(&[&feed]).unwrap();
+    let journeys = plan(&network, 0.0, 15_000.0, "2026-12-22T07:55");
+    assert_eq!(summary(&journeys)[0], "08:00:00 to 08:32:00, 2 rides");
+
+    feed.set(
+        "transfers.txt",
+        "from_stop_id,to_stop_id,transfer_type,min_transfer_time\nS,S,2,600",
+    );
+    let network = load(&[&feed]).unwrap();
+    let journeys = plan(&network, 0.0, 15_000.0, "2026-12-22T07:55");
+    assert_eq!(summary(&journeys)[0], "08:00:00 to 08:42:00, 2 rides");
+}
+
+fn load_error(feeds: &[&FeedText]) -> String {
+    load(feeds).err().unwrap().to_string()
+}
+
+#[test]
+fn a_broken_row_is_named_with_its_file_line_and_value() {
+    let header = "trip_id,arrival_time,departure_time,stop_id,stop_sequence";
+    let error_for_row = |row: &str| {
+        let mut feed = FeedText::standard();
+        feed.set(
+            "stop_times.txt",
+            &format!("{header}\ntrip-1,08:00:00,08:00:00,A,1\n{row}"),
+        );
+        load_error(&[&feed])
+    };
+
+    for (row, value) in [
+        (
+            "trip-1,08:10:00,08:10:00,nowhere,2",
+            "unknown stop_id 'nowhere'",
+        ),
+        ("ghost,08:10:00,08:10:00,B,2", "unknown trip_id 'ghost'"),
+        ("trip-1,8.10,08:10:00,B,2", "invalid arrival_time '8.10'"),
+        (
+            "trip-1,08:61:00,08:61:00,B,2",
+            "invalid arrival_time '08:61:00'",
+        ),
+    ] {
+        assert_eq!(
+            error_for_row(row),
+            format!("feed-0.zip: stop_times.txt line 3, {value}")
+        );
+    }
+}
+
+#[test]
+fn unknown_routes_services_and_missing_files_fail_the_load() {
+    let error_for_trip = |trip: &str| {
+        let mut feed = FeedText::standard();
+        feed.set("trips.txt", &format!("route_id,service_id,trip_id\n{trip}"));
+        load_error(&[&feed])
+    };
+    assert!(error_for_trip("9,weekdays,t").contains("unknown route_id '9'"));
+    assert!(error_for_trip("1,holidays,t").contains("unknown service_id 'holidays'"));
+
+    let mut feed = FeedText::standard();
+    feed.remove("stops.txt");
+    assert_eq!(load_error(&[&feed]), "feed-0.zip: stops.txt is missing");
+}
+
+#[test]
+fn a_trip_that_runs_backwards_in_time_fails_the_load() {
+    let mut feed = feed_without_trips();
+    feed.add_trip("1", &[("A", "08:00:00"), ("C", "07:59:00")]);
+
+    let error = load_error(&[&feed]);
+
+    assert!(
+        error.contains("trip-1") && error.contains("stop_sequence 1"),
+        "{error}"
+    );
+}
+
+#[test]
+fn feeds_in_two_time_zones_fail_the_load() {
+    let mut paris = FeedText::standard();
+    paris.set(
+        "agency.txt",
+        "agency_id,agency_name,agency_url,agency_timezone\n1,Paris,https://example.com,Europe/Paris",
+    );
+
+    let error = load_error(&[&FeedText::standard(), &paris]);
+
+    assert!(
+        error.contains("Europe/Paris") && error.contains("America/Toronto"),
+        "{error}"
+    );
+}
+
+#[test]
+fn stops_outside_the_road_network_are_only_ridden_through() {
+    let mut feed = FeedText::standard();
+    feed.set_stops(&[
+        ("A", 0.0),
+        ("B", 900_000.0),
+        ("C", 10_000.0),
+        ("D", 10_250.0),
+        ("E", 15_000.0),
+    ]);
+    let network = load(&[&feed]).unwrap();
+    assert_eq!(network.feeds()[0].stops_outside_road_network, 1);
+    let journeys = plan(&network, 0.0, 10_000.0, "2026-12-22T07:55");
+    assert_eq!(summary(&journeys), ["08:00:00 to 08:20:00, 1 rides"]);
+
+    feed.set_stops(&[
+        ("A", 900_000.0),
+        ("B", 900_100.0),
+        ("C", 900_200.0),
+        ("D", 900_300.0),
+        ("E", 900_400.0),
+    ]);
+    let error = load_error(&[&feed]);
+    assert!(error.contains("no stop is inside"), "{error}");
+}
+
+#[test]
+fn a_journey_changes_between_two_feeds_with_the_same_ids() {
+    let mut west = feed_without_trips();
+    west.set_stops(&[("1", 0.0), ("2", 10_000.0)]);
+    west.add_trip("1", &[("1", "08:00:00"), ("2", "08:20:00")]);
+    let mut east = feed_without_trips();
+    east.set_stops(&[("1", 10_250.0), ("2", 15_000.0)]);
+    east.add_trip("1", &[("1", "08:24:00"), ("2", "08:34:00")]);
+    let network = load(&[&west, &east]).unwrap();
+
+    let journeys = plan(&network, 0.0, 15_000.0, "2026-12-22T07:55");
+
+    assert_eq!(summary(&journeys), ["08:00:00 to 08:34:00, 2 rides"]);
+    assert_eq!(network.feeds().len(), 2);
+}
+
+const SHAPED_TRIP: &str = "route_id,service_id,trip_id,shape_id\n1,weekdays,t,bent";
+
+fn assert_line(actual: &[Coord], expected: &[Coord]) {
+    assert_eq!(actual.len(), expected.len(), "{actual:?}");
+    for (actual, expected) in actual.iter().zip(expected) {
+        assert!(actual.distance_to(*expected) < 0.5, "{actual:?}");
+    }
+}
+
+#[test]
+fn a_ride_follows_its_part_of_the_shape() {
+    let corners = [
+        at(0.0, 0.0),
+        at(5_000.0, 0.0),
+        at(7_500.0, 2_000.0),
+        at(10_000.0, 0.0),
+    ];
+    let ride_from_b_to_c = |with_distances: bool| {
+        let shape_rows: Vec<String> = corners
+            .iter()
+            .enumerate()
+            .map(|(index, corner)| {
+                let distance = if with_distances {
+                    (index * 10).to_string()
+                } else {
+                    String::new()
+                };
+                format!(
+                    "bent,{:.12},{:.12},{index},{distance}",
+                    corner.lat, corner.lon
+                )
+            })
+            .collect();
+        let mut feed = FeedText::standard();
+        feed.set(
+            "shapes.txt",
+            &format!(
+                "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n{}",
+                shape_rows.join("\n")
+            ),
+        );
+        feed.set("trips.txt", SHAPED_TRIP);
+        let distances = if with_distances {
+            ["0", "10", "30"]
+        } else {
+            ["", "", ""]
+        };
+        feed.set(
+            "stop_times.txt",
+            &format!(
+                "trip_id,arrival_time,departure_time,stop_id,stop_sequence,shape_dist_traveled
+t,08:00:00,08:00:00,A,1,{}\nt,08:10:00,08:10:00,B,2,{}\nt,08:20:00,08:20:00,C,3,{}",
+                distances[0], distances[1], distances[2]
+            ),
+        );
+        let network = load(&[&feed]).unwrap();
+        let journeys = plan(&network, 5_000.0, 10_000.0, "2026-12-22T07:55");
+        rides(&journeys[0])[0].geometry.clone()
+    };
+
+    for with_distances in [true, false] {
+        assert_line(&ride_from_b_to_c(with_distances), &corners[1..]);
+    }
+}
+
+#[test]
+fn a_shape_that_comes_back_along_the_same_road_is_not_cut_short() {
+    let mut feed = feed_without_trips();
+    let far_end = at(10_000.0, 0.0);
+    let on_the_way_back = at(0.0, 10.0);
+    feed.set(
+        "shapes.txt",
+        &format!(
+            "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence
+bent,0,0,1\nbent,0,{:.12},2\nbent,{:.12},{:.12},3\nbent,{:.12},0,4",
+            far_end.lon, on_the_way_back.lat, far_end.lon, on_the_way_back.lat
+        ),
+    );
+    // the stop at 5,000 m is closer to the way back than to the way out
+    feed.set(
+        "stops.txt",
+        &format!(
+            "stop_id,stop_name,stop_lat,stop_lon\nA,A,0,0\nB,B,{:.12},{:.12}\nC,C,0,{:.12}\nD,D,{:.12},{:.12}",
+            at(0.0, 6.0).lat,
+            at(5_000.0, 0.0).lon,
+            far_end.lon,
+            on_the_way_back.lat,
+            at(2_000.0, 0.0).lon
+        ),
+    );
+    feed.set("trips.txt", SHAPED_TRIP);
+    feed.set(
+        "stop_times.txt",
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence
+t,08:00:00,08:00:00,A,1\nt,08:10:00,08:10:00,B,2\nt,08:20:00,08:20:00,C,3\nt,08:40:00,08:40:00,D,4",
+    );
+    let network = load(&[&feed]).unwrap();
+
+    let journeys = plan(&network, 0.0, 5_000.0, "2026-12-22T07:55");
+
+    let line = &rides(&journeys[0])[0].geometry;
+    assert_line(line, &[at(0.0, 0.0), at(5_000.0, 0.0)]);
+}
+
+#[test]
+fn a_departure_with_an_offset_is_refused() {
+    for text in ["2026-12-22T08:30-05:00", "2026-12-22T08:30Z", "08:30", ""] {
+        assert!(parse_local_time(text).is_err(), "{text}");
+    }
+    assert!(parse_local_time("2026-12-22T08:30:15").is_ok());
+}

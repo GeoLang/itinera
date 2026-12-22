@@ -8,6 +8,7 @@
 mod handlers;
 pub mod metrics;
 mod state;
+mod transit;
 
 pub use handlers::router;
 pub use state::AppState;

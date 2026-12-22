@@ -166,6 +166,105 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /transit/plan:
+    get:
+      summary: Plan a trip by public transit
+      description: >-
+        Every journey for which no other one arrives as early with as few rides, ordered
+        by arrival. A direct walk within `max_walk_s` is a journey with 0 rides. Needs the
+        server started with `--gtfs`.
+      parameters:
+        - name: from
+          in: query
+          required: true
+          schema:
+            type: string
+          description: "Origin as lat,lon"
+          example: "43.7311,7.4197"
+        - name: to
+          in: query
+          required: true
+          schema:
+            type: string
+          description: "Destination as lat,lon"
+          example: "43.7475,7.4345"
+        - name: departure
+          in: query
+          required: true
+          schema:
+            type: string
+          description: >-
+            Local time in the time zone of the feeds, without an offset. For a time that
+            occurs twice when clocks go back, the first is used.
+          example: "2026-12-22T08:30"
+        - name: max_walk_s
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 1800
+            default: 900
+          description: Longest first walk and longest last walk, in seconds
+      responses:
+        '200':
+          description: Journeys
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [journeys]
+                properties:
+                  journeys:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TransitJourney'
+        '400':
+          description: >-
+            Bad coordinate, departure or `max_walk_s`, a point outside the network, a date
+            outside the service dates of the feeds, or no feed directory given at start
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: No journey arrives within 24 hours of the departure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          $ref: '#/components/responses/TransitUnavailable'
+
+  /transit/feeds:
+    get:
+      summary: List the loaded GTFS feeds
+      description: The list is empty when the server was started without `--gtfs` or the feeds failed to load.
+      responses:
+        '200':
+          description: Feeds
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [timezone, load_error, feeds]
+                properties:
+                  timezone:
+                    type: [string, 'null']
+                    example: America/Toronto
+                  load_error:
+                    type: [string, 'null']
+                    description: Why the feeds failed to load, with the file and the line
+                  feeds:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TransitFeed'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/TransitUnavailable'
+
   /match:
     post:
       summary: Map match a GPS trace
@@ -628,6 +727,13 @@ components:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
 
+    TransitUnavailable:
+      description: The transit feeds are still loading, or for /transit/plan failed to load
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
     Unauthorized:
       description: Missing or invalid bearer token. The body is empty.
 
@@ -740,6 +846,175 @@ components:
         maneuver:
           type: string
           description: "Maneuver name, e.g. Depart, TurnRight, Arrive"
+
+    TransitFeed:
+      type: object
+      properties:
+        file:
+          type: string
+        publisher:
+          type: [string, 'null']
+        version:
+          type: [string, 'null']
+        agencies:
+          type: array
+          items:
+            type: string
+        service_start:
+          type: string
+          format: date
+        service_end:
+          type: string
+          format: date
+        stops:
+          type: integer
+          description: Stops where at least one trip stops
+        routes:
+          type: integer
+        trips:
+          type: integer
+        skipped_rows:
+          type: object
+          properties:
+            trip_under_two_stops:
+              type: integer
+              description: Trips that stop at fewer than two stops
+            pickup_window:
+              type: integer
+              description: "`stop_times.txt` rows with a pickup or drop-off window"
+            route_or_trip_transfer:
+              type: integer
+              description: "`transfers.txt` rows limited to a route or a trip"
+        stops_outside_road_network:
+          type: integer
+          description: Stops that can be ridden through but not walked to
+
+    TransitJourney:
+      type: object
+      properties:
+        departure:
+          type: string
+          format: date-time
+          description: The latest time that still catches the first ride
+        arrival:
+          type: string
+          format: date-time
+        duration_s:
+          type: integer
+        rides:
+          type: integer
+        walk_s:
+          type: integer
+        legs:
+          type: array
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/TransitWalkLeg'
+              - $ref: '#/components/schemas/TransitRideLeg'
+
+    TransitWalkLeg:
+      type: object
+      properties:
+        kind:
+          type: string
+          const: walk
+        departure:
+          type: string
+          format: date-time
+        arrival:
+          type: string
+          format: date-time
+        distance_m:
+          type: number
+        from:
+          $ref: '#/components/schemas/TransitPlace'
+        to:
+          $ref: '#/components/schemas/TransitPlace'
+        geometry:
+          type: array
+          items:
+            $ref: '#/components/schemas/LatLonPair'
+        steps:
+          type: array
+          description: Empty for a walk between two platforms of one station
+          items:
+            $ref: '#/components/schemas/RouteStep'
+
+    TransitRideLeg:
+      type: object
+      properties:
+        kind:
+          type: string
+          const: ride
+        departure:
+          type: string
+          format: date-time
+        arrival:
+          type: string
+          format: date-time
+        route:
+          type: object
+          properties:
+            short_name:
+              type: [string, 'null']
+            long_name:
+              type: [string, 'null']
+            type:
+              type: integer
+              description: GTFS `route_type`
+            color:
+              type: [string, 'null']
+              description: Six hex digits without a leading `#`
+            agency:
+              type: string
+        headsign:
+          type: [string, 'null']
+        headway_s:
+          type: [integer, 'null']
+          description: Set when the feed gives only a headway, so the times are approximate
+        from:
+          allOf:
+            - $ref: '#/components/schemas/TransitPlace'
+            - type: object
+              properties:
+                pickup_type:
+                  type: integer
+                  description: 2 means phone the agency, 3 means ask the driver
+        to:
+          allOf:
+            - $ref: '#/components/schemas/TransitPlace'
+            - type: object
+              properties:
+                drop_off_type:
+                  type: integer
+                  description: 2 means phone the agency, 3 means ask the driver
+        stops_between:
+          type: array
+          items:
+            allOf:
+              - $ref: '#/components/schemas/TransitPlace'
+              - type: object
+                properties:
+                  arrival:
+                    type: string
+                    format: date-time
+        geometry:
+          type: array
+          items:
+            $ref: '#/components/schemas/LatLonPair'
+
+    TransitPlace:
+      type: object
+      properties:
+        name:
+          type: [string, 'null']
+          description: Stop name, null for the origin and the destination
+        lat:
+          type: number
+          format: double
+        lon:
+          type: number
+          format: double
 
     NearestResponse:
       type: object

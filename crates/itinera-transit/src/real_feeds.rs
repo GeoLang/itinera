@@ -1,0 +1,468 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::path::PathBuf;
+
+use itinera_graph::{Coord, Graph};
+use jiff::ToSpan;
+use jiff::civil::{Date, date};
+
+use crate::day_timetable::{DayTimetable, SECONDS_PER_DAY};
+use crate::network::{DEFAULT_MAX_WALK_S, TransitNetwork, TripRequest};
+use crate::raptor::{Ends, Search};
+use crate::stop_walks::{Place, StopWalk, StopWalks, direct_walk_s};
+
+const MOST_RIDES: usize = 12;
+const NEVER: i32 = i32::MAX;
+
+struct FeedCounts {
+    stops: usize,
+    trips: usize,
+    trips_on_december_22: usize,
+}
+
+struct RandomNumbers(u64);
+
+impl RandomNumbers {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+}
+
+struct ReferenceStopTime {
+    sequence: u32,
+    stop: usize,
+    arrival_s: i32,
+    departure_s: i32,
+    allows_boarding: bool,
+    allows_alighting: bool,
+}
+
+struct ReferenceTrip {
+    service: String,
+    stop_times: Vec<ReferenceStopTime>,
+}
+
+struct ReferenceFeed {
+    trips: Vec<ReferenceTrip>,
+    calendar: Vec<HashMap<String, String>>,
+    calendar_dates: Vec<HashMap<String, String>>,
+}
+
+struct Connection {
+    departure_s: i32,
+    arrival_s: i32,
+    trip: usize,
+    sequence: u32,
+    from: usize,
+    to: usize,
+    allows_boarding: bool,
+    allows_alighting: bool,
+}
+
+fn rows(path: &PathBuf, file: &str) -> Vec<HashMap<String, String>> {
+    let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+    csv::Reader::from_reader(archive.by_name(file).unwrap())
+        .deserialize()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn clock_seconds(time: &str) -> i32 {
+    time.split(':').fold(0, |seconds, part| {
+        seconds * 60 + part.parse::<i32>().unwrap()
+    })
+}
+
+impl ReferenceFeed {
+    fn read(path: &PathBuf) -> Self {
+        let mut trips = Vec::new();
+        let mut trip_index = HashMap::new();
+        for trip in rows(path, "trips.txt") {
+            trip_index.insert(trip["trip_id"].clone(), trips.len());
+            trips.push(ReferenceTrip {
+                service: trip["service_id"].clone(),
+                stop_times: Vec::new(),
+            });
+        }
+
+        let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let mut reader = csv::Reader::from_reader(archive.by_name("stop_times.txt").unwrap());
+        let headers = reader.headers().unwrap().clone();
+        let index = |name: &str| headers.iter().position(|header| header == name).unwrap();
+        let (trip_id, stop_id, sequence) =
+            (index("trip_id"), index("stop_id"), index("stop_sequence"));
+        let (arrival, departure) = (index("arrival_time"), index("departure_time"));
+        let (pickup, drop_off) = (index("pickup_type"), index("drop_off_type"));
+        // read_stop_times numbers stops in the order of their first row too
+        let mut stop_index: HashMap<String, usize> = HashMap::new();
+        let mut record = csv::StringRecord::new();
+        while reader.read_record(&mut record).unwrap() {
+            let stop = match stop_index.get(&record[stop_id]) {
+                Some(&stop) => stop,
+                None => {
+                    stop_index.insert(record[stop_id].to_string(), stop_index.len());
+                    stop_index.len() - 1
+                }
+            };
+            trips[trip_index[&record[trip_id]]]
+                .stop_times
+                .push(ReferenceStopTime {
+                    sequence: record[sequence].parse().unwrap(),
+                    stop,
+                    arrival_s: clock_seconds(&record[arrival]),
+                    departure_s: clock_seconds(&record[departure]),
+                    allows_boarding: &record[pickup] != "1",
+                    allows_alighting: &record[drop_off] != "1",
+                });
+        }
+        for trip in &mut trips {
+            trip.stop_times.sort_by_key(|time| time.sequence);
+        }
+        Self {
+            trips,
+            calendar: rows(path, "calendar.txt"),
+            calendar_dates: rows(path, "calendar_dates.txt"),
+        }
+    }
+
+    fn runs_on(&self, service: &str, date: Date) -> bool {
+        let day = date.strftime("%Y%m%d").to_string();
+        let exception = self
+            .calendar_dates
+            .iter()
+            .find(|row| row["service_id"] == service && row["date"] == day);
+        if let Some(exception) = exception {
+            return exception["exception_type"] == "1";
+        }
+        let weekday = date.strftime("%A").to_string().to_lowercase();
+        self.calendar.iter().any(|row| {
+            row["service_id"] == service
+                && row[&weekday] == "1"
+                && (row["start_date"].as_str()..=row["end_date"].as_str()).contains(&day.as_str())
+        })
+    }
+
+    fn services_on(&self, date: Date) -> HashMap<&str, bool> {
+        let mut services = HashMap::new();
+        for trip in &self.trips {
+            services
+                .entry(trip.service.as_str())
+                .or_insert_with(|| self.runs_on(&trip.service, date));
+        }
+        services
+    }
+
+    // no clock change falls in the two weeks of either feed, so a day is 86,400 s
+    fn connections_around(&self, date: Date) -> Vec<Connection> {
+        let mut connections = Vec::new();
+        for days in -2..=1 {
+            let services = self.services_on(date.checked_add(days.days()).unwrap());
+            let shift_s = days * SECONDS_PER_DAY;
+            for (trip_index, trip) in self.trips.iter().enumerate() {
+                if !services[trip.service.as_str()] {
+                    continue;
+                }
+                let trip_on_day = trip_index + (days + 2) as usize * self.trips.len();
+                for pair in trip.stop_times.windows(2) {
+                    connections.push(Connection {
+                        departure_s: pair[0].departure_s + shift_s,
+                        arrival_s: pair[1].arrival_s + shift_s,
+                        trip: trip_on_day,
+                        sequence: pair[0].sequence,
+                        from: pair[0].stop,
+                        to: pair[1].stop,
+                        allows_boarding: pair[0].allows_boarding,
+                        allows_alighting: pair[1].allows_alighting,
+                    });
+                }
+            }
+        }
+        connections.sort_by_key(|connection| {
+            (
+                connection.departure_s,
+                connection.arrival_s,
+                connection.trip,
+                connection.sequence,
+            )
+        });
+        connections
+    }
+
+    fn connection_scan(
+        &self,
+        connections: &[Connection],
+        walks: &StopWalks,
+        stop_count: usize,
+        ends: &Ends,
+    ) -> Vec<RidesAndArrival> {
+        let mut ready_s = vec![[NEVER; MOST_RIDES + 1]; stop_count];
+        let mut arrival_s_by_rides = vec![vec![NEVER; stop_count]; MOST_RIDES + 1];
+        let mut rides_on_trip = vec![usize::MAX; self.trips.len() * 4];
+        for walk in ends.access {
+            ready_s[walk.stop as usize][0] = ends.departure_s + walk.walk_s as i32;
+        }
+        let latest_s = ends.departure_s + SECONDS_PER_DAY;
+        let first =
+            connections.partition_point(|connection| connection.departure_s < ends.departure_s);
+        for connection in &connections[first..] {
+            if connection.departure_s > latest_s {
+                break;
+            }
+            let rides = &mut rides_on_trip[connection.trip];
+            if connection.allows_boarding {
+                let fewest = ready_s[connection.from][..MOST_RIDES]
+                    .iter()
+                    .position(|&ready_s| ready_s <= connection.departure_s);
+                if let Some(fewest) = fewest {
+                    *rides = (fewest + 1).min(*rides);
+                }
+            }
+            let rides = *rides;
+            if rides == usize::MAX
+                || !connection.allows_alighting
+                || connection.arrival_s > latest_s
+                || connection.arrival_s >= arrival_s_by_rides[rides][connection.to]
+            {
+                continue;
+            }
+            arrival_s_by_rides[rides][connection.to] = connection.arrival_s;
+            for change in walks.changes_from(connection.to) {
+                let ready_s = &mut ready_s[change.to as usize][rides];
+                *ready_s = (connection.arrival_s + change.ready_after_s as i32).min(*ready_s);
+            }
+        }
+
+        let mut best_s = ends
+            .direct_walk_s
+            .map_or(NEVER, |walk_s| ends.departure_s + walk_s as i32);
+        let mut found = Vec::new();
+        for (rides, arrival_s) in arrival_s_by_rides.iter().enumerate().skip(1) {
+            let fastest_s = ends
+                .egress
+                .iter()
+                .filter(|walk| arrival_s[walk.stop as usize] != NEVER)
+                .map(|walk| arrival_s[walk.stop as usize] + walk.walk_s as i32)
+                .min()
+                .unwrap_or(NEVER);
+            if fastest_s < best_s && fastest_s <= latest_s {
+                best_s = fastest_s;
+                found.push(RidesAndArrival {
+                    rides,
+                    arrival_s: fastest_s,
+                });
+            }
+        }
+        found
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RidesAndArrival {
+    rides: usize,
+    arrival_s: i32,
+}
+
+fn compare_with_connection_scan(city: &str, expected: &FeedCounts) {
+    let directory = PathBuf::from(std::env::var("ITINERA_TRANSIT_PROOF_DATA").unwrap());
+    let feed_path = directory.join(format!("{city}.zip"));
+    let graph_path = directory.join(format!("{city}.graph.bin"));
+    let graph = Graph::from_bytes(&std::fs::read(graph_path).unwrap()).unwrap();
+    let network = TransitNetwork::load(std::slice::from_ref(&feed_path), &graph).unwrap();
+    let reference = ReferenceFeed::read(&feed_path);
+
+    let feed = &network.feeds()[0];
+    assert_eq!(feed.stops, expected.stops);
+    assert_eq!(feed.trips, expected.trips);
+    let services = reference.services_on(date(2026, 12, 22));
+    let timetable = &network.timetable;
+    let trips_on_december_22 = timetable
+        .trips
+        .iter()
+        .filter(|trip| timetable.services[trip.service as usize].runs_on(date(2026, 12, 22)))
+        .count();
+    let reference_trips: Vec<&ReferenceTrip> = reference
+        .trips
+        .iter()
+        .filter(|trip| services[trip.service.as_str()])
+        .collect();
+    assert_eq!(reference_trips.len(), expected.trips_on_december_22);
+    // 9 trips of toronto's route 507 have one stop on this day
+    let with_a_ride = reference_trips
+        .iter()
+        .filter(|trip| trip.stop_times.len() > 1);
+    assert_eq!(trips_on_december_22, with_a_ride.count());
+
+    let mut random = RandomNumbers(20_261_222);
+    let stop_count = timetable.stops.len();
+    // a tuesday, a holiday, a sunday and the last weekday of both feeds
+    for day in [
+        date(2026, 12, 22),
+        date(2026, 12, 25),
+        date(2026, 12, 27),
+        date(2027, 1, 1),
+    ] {
+        let connections = reference.connections_around(day);
+        let day_timetable = DayTimetable::build(timetable, day);
+        for _ in 0..250 {
+            let departure_s = random.below(SECONDS_PER_DAY as usize) as i32;
+            let mut stop = || random.below(stop_count) as u32;
+            let (from, to) = (stop(), stop());
+            let ends = Ends {
+                access: &[StopWalk {
+                    stop: from,
+                    walk_s: 0,
+                }],
+                egress: &[StopWalk {
+                    stop: to,
+                    walk_s: 0,
+                }],
+                departure_s,
+                direct_walk_s: None,
+            };
+            let search = Search {
+                timetable,
+                day: &day_timetable,
+                walks: &network.walks,
+            };
+            let found: Vec<RidesAndArrival> = search
+                .fastest_rides(&ends)
+                .iter()
+                .map(|rides| {
+                    let last = rides[rides.len() - 1];
+                    RidesAndArrival {
+                        rides: rides.len(),
+                        arrival_s: day_timetable
+                            .stop_time(last.line, last.trip, last.alight)
+                            .arrival_s,
+                    }
+                })
+                .collect();
+            let scanned =
+                reference.connection_scan(&connections, &network.walks, stop_count, &ends);
+            assert_eq!(
+                found, scanned,
+                "stop {from} to {to} on {day} at {departure_s} s"
+            );
+        }
+
+        for _ in 0..250 {
+            let departure_s = random.below(SECONDS_PER_DAY as usize) as i32;
+            let mut near_a_stop = || {
+                let stop = timetable.stops[random.below(stop_count)].coord;
+                let mut offset = || (random.below(600) as f64 - 300.0) / 100_000.0;
+                Coord::new(stop.lat + offset(), stop.lon + offset())
+            };
+            let (from, to) = (near_a_stop(), near_a_stop());
+            let (Ok(origin), Ok(destination)) = (
+                Place::snap(&graph, "origin", from),
+                Place::snap(&graph, "destination", to),
+            ) else {
+                continue;
+            };
+            let stops_near = |place: &Place| {
+                network
+                    .walks
+                    .stops_within(&graph, place, DEFAULT_MAX_WALK_S)
+            };
+            let direct_walk_s = direct_walk_s(&graph, &origin, &destination, DEFAULT_MAX_WALK_S);
+            let mut scanned = reference.connection_scan(
+                &connections,
+                &network.walks,
+                stop_count,
+                &Ends {
+                    access: &stops_near(&origin),
+                    egress: &stops_near(&destination),
+                    departure_s,
+                    direct_walk_s,
+                },
+            );
+            scanned.reverse();
+            scanned.extend(direct_walk_s.map(|walk_s| RidesAndArrival {
+                rides: 0,
+                arrival_s: departure_s + walk_s as i32,
+            }));
+
+            let request = TripRequest {
+                from,
+                to,
+                departure: day
+                    .at(0, 0, 0, 0)
+                    .checked_add(departure_s.seconds())
+                    .unwrap(),
+                max_walk_s: DEFAULT_MAX_WALK_S,
+            };
+            let journeys = network.plan(&graph, &request).unwrap_or_default();
+            let planned: Vec<RidesAndArrival> = journeys
+                .iter()
+                .map(|journey| RidesAndArrival {
+                    rides: journey.ride_count(),
+                    arrival_s: (journey.arrival.timestamp().as_second()
+                        - day_timetable.start.as_second()) as i32,
+                })
+                .collect();
+            assert_eq!(planned, scanned, "{request:?}");
+            for journey in &journeys {
+                check_that_legs_connect(journey, from, to);
+            }
+        }
+    }
+}
+
+fn check_that_legs_connect(journey: &crate::Journey, from: Coord, to: Coord) {
+    use crate::Leg;
+    let mut now = journey.departure.timestamp();
+    let mut here = from;
+    for leg in &journey.legs {
+        let (departure, arrival, start, end) = match leg {
+            Leg::Walk(walk) => (
+                &walk.departure,
+                &walk.arrival,
+                walk.from.coord,
+                walk.to.coord,
+            ),
+            Leg::Ride(ride) => (
+                &ride.departure,
+                &ride.arrival,
+                ride.from.coord,
+                ride.to.coord,
+            ),
+        };
+        // a walk under half a second has no leg, that is at most 0.7 m
+        assert!(here.distance_to(start) < 0.7, "{journey:?}");
+        assert!(now <= departure.timestamp(), "{journey:?}");
+        assert!(departure.timestamp() <= arrival.timestamp(), "{journey:?}");
+        now = arrival.timestamp();
+        here = end;
+    }
+    assert!(here.distance_to(to) < 0.7, "{journey:?}");
+    assert_eq!(now, journey.arrival.timestamp());
+}
+
+#[test]
+#[ignore = "needs the feeds and graphs from scripts/prove-transit.sh"]
+fn monaco_journeys_match_a_connection_scan() {
+    compare_with_connection_scan(
+        "monaco",
+        &FeedCounts {
+            stops: 93,
+            trips: 2_441,
+            trips_on_december_22: 1_318,
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs the feeds and graphs from scripts/prove-transit.sh"]
+fn toronto_journeys_match_a_connection_scan() {
+    compare_with_connection_scan(
+        "toronto",
+        &FeedCounts {
+            stops: 9_330,
+            trips: 198_967,
+            trips_on_december_22: 38_168,
+        },
+    );
+}

@@ -21,6 +21,7 @@ The routing crates have no C dependencies. The server's JWT stack pulls in `aws-
 - **Turn-by-turn**: maneuvers from the bearing change at each node.
 - **Map matching**: HMM snapping of GPS traces onto the loaded graph.
 - **Network analysis**: connected components, OD matrix, closest facility, approximate betweenness centrality.
+- **Public transit**: trips by bus, tram, subway, train and ferry from GTFS feeds, with walking over the road graph.
 - **Delivery stop ordering**: nearest neighbour plus 2-opt over great-circle distances.
 - **Coverage check**: a route, isochrone or network analysis point outside the loaded network is refused with a message naming the network bounds. The bounds are the ones declared in the OSM file, otherwise the node extent grown by the longest edge.
 
@@ -33,6 +34,7 @@ itinera/
 │   ├── itinera-core/     # Dijkstra, A*, CH, isochrones, maneuvers, network analysis, stop ordering
 │   ├── itinera-osm/      # OSM XML + PBF import, tag parsing
 │   ├── itinera-match/    # HMM map matching of GPS traces
+│   ├── itinera-transit/  # GTFS reading, day timetables, trip search
 │   ├── itinera-server/   # Axum HTTP API
 │   └── itinera-cli/      # the itinera binary: import, preprocess, serve, route, isochrone
 └── docs/                 # GitHub Pages site and OpenAPI spec
@@ -81,9 +83,23 @@ itinera isochrone --center 43.7345,7.4203 --max-seconds 600 --graph graph.bin
 `route` takes `--algorithm astar|dijkstra`. `isochrone` prints a summary
 followed by a GeoJSON Feature.
 
+### Public transit
+
+Put one or more GTFS zips in a directory and pass it to `serve`. The feeds load in the background, and `/transit/*` answers 503 until they are ready.
+
+```bash
+mkdir -p gtfs
+cp /path/to/feed.zip gtfs/
+itinera serve --bind 127.0.0.1:5000 --graph graph.bin --gtfs gtfs
+curl -fsS 'http://127.0.0.1:5000/transit/feeds'
+curl -fsS 'http://127.0.0.1:5000/transit/plan?from=43.7311,7.4197&to=43.7475,7.4345&departure=2026-12-22T08:30'
+```
+
+`departure` is local time in the feed's time zone, without an offset. All feeds must be in the same time zone. A new zip needs a restart. Most feeds cover a few weeks, and a departure outside their dates answers 400 with those dates.
+
 ### Docker
 
-Tagged releases publish `ghcr.io/geolang/itinera` and prebuilt binaries for Linux and macOS on x86_64 and aarch64. The image serves `/data/graph.bin` on port 3000. If the graph is missing and `/data/region.osm.pbf` exists, it imports that first, so `/data` must be writable.
+Tagged releases publish `ghcr.io/geolang/itinera` and prebuilt binaries for Linux and macOS on x86_64 and aarch64. The image serves `/data/graph.bin` on port 3000. If the graph is missing and `/data/region.osm.pbf` exists, it imports that first, so `/data` must be writable. GTFS zips in `/data/gtfs` are loaded too.
 
 ```bash
 mkdir -p data
@@ -100,6 +116,8 @@ docker run -p 3000:3000 -v "$PWD/data:/data" ghcr.io/geolang/itinera:latest
 | `GET /route?from=lat,lon&to=lat,lon` | Shortest route with turn-by-turn steps |
 | `GET /nearest?lat=...&lon=...` | Nearest graph node |
 | `GET /isochrone?lat=...&lon=...&max_seconds=...` | Reachability polygon |
+| `GET /transit/plan?from=lat,lon&to=lat,lon&departure=...` | Trips by public transit leaving at a local time |
+| `GET /transit/feeds` | Loaded GTFS feeds, their dates and skipped rows |
 | `POST /match` | Snap a GPS trace to the road network |
 | `POST /delivery/optimize` | Stop ordering over great-circle distances at a fixed 30 km/h, not road distances |
 | `POST /network/components` | Connected components of the graph |
@@ -116,6 +134,8 @@ The full request and response shapes are in [docs/openapi.yaml](docs/openapi.yam
 - `profile`: `car`, `bicycle`, `pedestrian`, `truck`. Defaults to the server's `--profile`.
 - `algorithm`, `/route` only: `astar` (default), `dijkstra`, `ch`.
 - `concavity`, `/isochrone` only: `2.0` (default), zero or greater. Lower values follow the road network more closely, infinity gives a convex boundary.
+
+**Public transit:** `/transit/plan` returns every journey for which no other one arrives as early with as few rides, ordered by arrival. `max_walk_s` (default 900, at most 1800) limits the first and the last walk. Walks between stops take at most 10 minutes, and a change takes 60 s on top of the walk. Walking uses roads only, see [Routing Profiles](#routing-profiles). `transfers.txt` rows for a route or a trip and `stop_times.txt` rows with a pickup window are skipped, and so are trips with one stop. They are counted in `/transit/feeds`. Any other row that cannot be read fails the load, and `load_error` in `/transit/feeds` has the file and the line.
 
 **Authentication:** with `ITINERA_JWT_SECRET` set, every endpoint except `/health`, `/healthz`, `/readyz` and `/metrics` needs an `Authorization: Bearer` header holding an HS256 JWT signed with that secret, carrying `sub`, `exp` and `role` claims. With the variable unset the server answers every request. `docker-compose.yml` sets it to `change-me-in-production`.
 

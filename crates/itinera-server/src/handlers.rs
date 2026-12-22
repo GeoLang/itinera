@@ -14,14 +14,15 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use itinera_core::{
-    ContractionHierarchy, DEFAULT_CONCAVITY, Route, astar, dijkstra, isochrone, network_analysis,
-    vrp,
+    ContractionHierarchy, DEFAULT_CONCAVITY, Route, RouteStep, astar, dijkstra, isochrone,
+    network_analysis, vrp,
 };
 use itinera_graph::{Coord, Graph, RoadPoint, SpeedProfile};
 use itinera_match::{GpsPoint, MapMatchRequest, MapMatchResult, MatchProfile, match_trace};
 
 use crate::metrics;
 use crate::state::AppState;
+use crate::transit::{transit_feeds, transit_plan};
 
 /// Build the HTTP router.
 pub fn router(state: AppState) -> Router {
@@ -38,6 +39,8 @@ pub fn router(state: AppState) -> Router {
         .route("/network/od-matrix", post(network_od_matrix))
         .route("/network/closest-facility", post(network_closest_facility))
         .route("/network/betweenness", post(network_betweenness))
+        .route("/transit/feeds", get(transit_feeds))
+        .route("/transit/plan", get(transit_plan))
         .route("/health", get(health_handler))
         .route("/healthz", get(liveness_handler))
         .route("/readyz", get(readiness_handler))
@@ -98,11 +101,22 @@ struct RouteResponse {
 }
 
 #[derive(Debug, Serialize)]
-struct StepResponse {
+pub(crate) struct StepResponse {
     distance_m: f64,
     duration_s: f64,
     name: Option<String>,
     maneuver: String,
+}
+
+impl From<&RouteStep> for StepResponse {
+    fn from(step: &RouteStep) -> Self {
+        Self {
+            distance_m: step.distance_m,
+            duration_s: step.duration_s,
+            name: step.name.clone(),
+            maneuver: format!("{:?}", step.maneuver),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -121,8 +135,8 @@ struct IsochroneResponse {
 }
 
 #[derive(Debug, Serialize)]
-struct ErrorResponse {
-    error: String,
+pub(crate) struct ErrorResponse {
+    pub error: String,
 }
 
 // === Handlers ===
@@ -191,16 +205,7 @@ async fn route_handler(
         from_snap_distance_m,
         to_snap_distance_m,
         geometry: route.geometry.iter().map(|c| [c.lat, c.lon]).collect(),
-        steps: route
-            .steps
-            .iter()
-            .map(|s| StepResponse {
-                distance_m: s.distance_m,
-                duration_s: s.duration_s,
-                name: s.name.clone(),
-                maneuver: format!("{:?}", s.maneuver),
-            })
-            .collect(),
+        steps: route.steps.iter().map(StepResponse::from).collect(),
     }))
 }
 
@@ -261,7 +266,7 @@ async fn isochrone_handler(
 
 // === Helpers ===
 
-async fn run_with_permit<T: Send + 'static>(
+pub(crate) async fn run_with_permit<T: Send + 'static>(
     permits: &Arc<Semaphore>,
     work: impl FnOnce() -> T + Send + 'static,
 ) -> T {
@@ -300,7 +305,7 @@ fn snap_distance_m(graph: &Graph, requested: Coord, snapped: &RoadPoint) -> f64 
     requested.distance_to(graph.road_point_coord(snapped))
 }
 
-fn parse_coord(s: &str) -> Result<Coord, String> {
+pub(crate) fn parse_coord(s: &str) -> Result<Coord, String> {
     let parts: Vec<&str> = s.split(',').collect();
     if parts.len() != 2 {
         return Err(format!(
@@ -332,7 +337,7 @@ fn resolve_profile(
     }
 }
 
-fn bad_request(msg: String) -> (StatusCode, Json<ErrorResponse>) {
+pub(crate) fn bad_request(msg: String) -> (StatusCode, Json<ErrorResponse>) {
     (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg }))
 }
 

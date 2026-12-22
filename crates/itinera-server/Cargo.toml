@@ -11,6 +11,7 @@ authors.workspace = true
 itinera-core = { workspace = true }
 itinera-graph = { workspace = true }
 itinera-match = { workspace = true }
+itinera-transit = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -24,6 +25,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
+tempfile = "3"
+zip = { version = "9.10", default-features = false }
 http-body-util = "0.1"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
 tower = { version = "0.5", features = ["util"] }

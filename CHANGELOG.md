@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased] - 2026-12-22
+
+- `itinera serve --gtfs <directory>` loads GTFS feeds, and `GET /transit/plan` plans trips by
+  public transit leaving at a given time. `GET /transit/feeds` lists the feeds. The Docker image
+  loads the zips in `/data/gtfs`.
+
 ## [Unreleased] - 2026-12-21
 
 - Routes, isochrones, the OD matrix and closest facility start and end at the closest point
