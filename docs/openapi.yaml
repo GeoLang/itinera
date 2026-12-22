@@ -170,9 +170,10 @@ paths:
     get:
       summary: Plan a trip by public transit
       description: >-
-        Every journey for which no other one arrives as early with as few rides, ordered
-        by arrival. A direct walk within `max_walk_s` is a journey with 0 rides. Needs the
-        server started with `--gtfs`.
+        Every journey for which no other one leaves as late and arrives as early with as
+        few rides. Either `departure` or `arrival` is needed. With `departure`, journeys are
+        ordered by arrival. With `arrival`, the latest departure is first. A direct walk
+        within `max_walk_s` is a journey with 0 rides. Needs the server started with `--gtfs`.
       parameters:
         - name: from
           in: query
@@ -190,13 +191,28 @@ paths:
           example: "43.7475,7.4345"
         - name: departure
           in: query
-          required: true
           schema:
             type: string
           description: >-
-            Local time in the time zone of the feeds, without an offset. For a time that
+            Leave at this local time in the time zone of the feeds, without an offset. For a time that
             occurs twice when clocks go back, the first is used.
           example: "2026-12-22T08:30"
+        - name: window_minutes
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 120
+          description: >-
+            With `departure`, return the journeys that leave in this many minutes after it. A
+            journey is left out when one that leaves later, also after these minutes, arrives as
+            early with as few rides. The direct walk is returned once, at `departure`.
+        - name: arrival
+          in: query
+          schema:
+            type: string
+          description: Arrive by this local time, in place of `departure` and in the same format
+          example: "2026-12-22T09:00"
         - name: max_walk_s
           in: query
           schema:
@@ -220,7 +236,7 @@ paths:
                       $ref: '#/components/schemas/TransitJourney'
         '400':
           description: >-
-            Bad coordinate, departure or `max_walk_s`, a point outside the network, a date
+            Bad coordinate, time, `window_minutes` or `max_walk_s`, a point outside the network, a date
             outside the service dates of the feeds, or no feed directory given at start
           content:
             application/json:
@@ -229,7 +245,9 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
         '404':
-          description: No journey arrives within 24 hours of the departure
+          description: >-
+            No journey arrives within 24 hours of `departure`, leaves within
+            `window_minutes`, or leaves in the 24 hours before `arrival`
           content:
             application/json:
               schema:
@@ -240,7 +258,10 @@ paths:
   /transit/feeds:
     get:
       summary: List the loaded GTFS feeds
-      description: The list is empty when the server was started without `--gtfs` or the feeds failed to load.
+      description: >-
+        The list is empty when the server was started without `--gtfs` or no feed has loaded.
+        The feed directory is checked every minute and a changed zip is loaded. When that
+        fails, the feeds loaded before it stay in use and `load_error` has the reason.
       responses:
         '200':
           description: Feeds
@@ -255,7 +276,7 @@ paths:
                     example: America/Toronto
                   load_error:
                     type: [string, 'null']
-                    description: Why the feeds failed to load, with the file and the line
+                    description: Why the zips now in the directory failed to load, with the file and the line
                   feeds:
                     type: array
                     items:
@@ -728,7 +749,7 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
 
     TransitUnavailable:
-      description: The transit feeds are still loading, or for /transit/plan failed to load
+      description: The transit feeds are still loading, or for /transit/plan none has loaded
       content:
         application/json:
           schema:

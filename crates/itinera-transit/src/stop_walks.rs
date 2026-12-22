@@ -5,12 +5,17 @@ use itinera_core::{Route, TravelTimeTargets, astar};
 use itinera_graph::{Coord, Graph, RoadPoint, SpeedProfile};
 
 use crate::error::FeedError;
-use crate::timetable::{Timetable, TransferRule};
+use crate::timetable::{Stop, Timetable, TransferRule};
 
 const LONGEST_CHANGE_WALK_S: u32 = 600;
 const CHANGE_S: u32 = 60;
 // toronto's pathways.txt has a 90th percentile of 128 s between two platforms of one station
-const STATION_WALK_S: u32 = 120;
+const SHORTEST_STATION_WALK_S: u32 = 120;
+
+fn walking_s(metres: f64) -> f64 {
+    const WALKING_KMH: f64 = 5.0;
+    metres * 3.6 / WALKING_KMH
+}
 
 pub(crate) struct Place {
     pub coord: Coord,
@@ -29,8 +34,7 @@ impl Place {
     }
 
     fn seconds_to_road(&self) -> f64 {
-        const WALKING_KMH: f64 = 5.0;
-        self.metres_to_road * 3.6 / WALKING_KMH
+        walking_s(self.metres_to_road)
     }
 
     pub fn path_to(&self, graph: &Graph, end: &Self) -> Route {
@@ -62,13 +66,47 @@ pub(crate) struct Change {
     pub ready_after_s: u32,
 }
 
+pub(crate) struct Changes {
+    first_change: Vec<usize>,
+    changes: Vec<Change>,
+}
+
+impl Changes {
+    fn new(changes_from_stops: Vec<Vec<Change>>) -> Self {
+        let mut first_change = vec![0];
+        let mut changes = Vec::new();
+        for from_stop in changes_from_stops {
+            changes.extend(from_stop);
+            first_change.push(changes.len());
+        }
+        Self {
+            first_change,
+            changes,
+        }
+    }
+
+    pub fn leaving(&self, stop: usize) -> &[Change] {
+        &self.changes[self.first_change[stop]..self.first_change[stop + 1]]
+    }
+
+    pub fn mirrored(&self) -> Self {
+        let stop_count = self.first_change.len() - 1;
+        let mut changes_to_stops = vec![Vec::new(); stop_count];
+        for (to, stop) in (0..).zip(0..stop_count) {
+            for change in self.leaving(stop) {
+                changes_to_stops[change.to as usize].push(Change { to, ..*change });
+            }
+        }
+        Self::new(changes_to_stops)
+    }
+}
+
 pub(crate) struct StopWalks {
+    pub changes: Changes,
     places: Vec<Place>,
     stops: Vec<u32>,
     place_of_stop: Vec<Option<usize>>,
     targets: TravelTimeTargets,
-    first_change: Vec<usize>,
-    changes: Vec<Change>,
 }
 
 impl StopWalks {
@@ -103,13 +141,9 @@ impl StopWalks {
             places,
             stops,
             place_of_stop,
-            first_change: vec![0],
-            changes: Vec::new(),
+            changes: Changes::new(Vec::new()),
         };
-        for changes in walks.changes_from_every_stop(timetable, graph) {
-            walks.changes.extend(changes);
-            walks.first_change.push(walks.changes.len());
-        }
+        walks.changes = Changes::new(walks.changes_from_every_stop(timetable, graph));
         Ok(walks)
     }
 
@@ -147,13 +181,15 @@ impl StopWalks {
                     add(walk.stop, walk.walk_s);
                 }
             }
-            let station = timetable.stops[stop].station;
+            let Stop { station, coord, .. } = &timetable.stops[stop];
             for &sibling in station
                 .and_then(|station| stops_in_station.get(&station))
                 .into_iter()
                 .flatten()
             {
-                add(sibling, STATION_WALK_S);
+                let straight_line_m = coord.distance_to(timetable.stops[sibling as usize].coord);
+                let straight_line_s = walking_s(straight_line_m).round() as u32;
+                add(sibling, SHORTEST_STATION_WALK_S.max(straight_line_s));
             }
             let stop = stop as u32;
             add(stop, 0);
@@ -207,10 +243,6 @@ impl StopWalks {
             })
             .filter(|walk| walk.walk_s <= limit_s)
             .collect()
-    }
-
-    pub fn changes_from(&self, stop: usize) -> &[Change] {
-        &self.changes[self.first_change[stop]..self.first_change[stop + 1]]
     }
 
     pub fn place(&self, stop: usize) -> &Place {

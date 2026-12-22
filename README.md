@@ -80,8 +80,8 @@ itinera route --from 43.7345,7.4203 --to 43.7397,7.4264 --graph graph.bin
 itinera isochrone --center 43.7345,7.4203 --max-seconds 600 --graph graph.bin
 ```
 
-`route` takes `--algorithm astar|dijkstra`. `isochrone` prints a summary
-followed by a GeoJSON Feature.
+`route` takes `--algorithm astar|dijkstra`. `isochrone` prints a GeoJSON
+Feature to stdout and a summary to stderr.
 
 ### Public transit
 
@@ -95,7 +95,7 @@ curl -fsS 'http://127.0.0.1:5000/transit/feeds'
 curl -fsS 'http://127.0.0.1:5000/transit/plan?from=43.7311,7.4197&to=43.7475,7.4345&departure=2026-12-22T08:30'
 ```
 
-`departure` is local time in the feed's time zone, without an offset. All feeds must be in the same time zone. A new zip needs a restart. Most feeds cover a few weeks, and a departure outside their dates answers 400 with those dates.
+`departure` is local time in the feed's time zone, without an offset. `window_minutes=60` with it returns every good departure in the next hour. `arrival` in place of `departure` returns the latest departures that arrive by that time. All feeds must be in the same time zone. The directory is checked every minute, and a new or changed zip is loaded without a restart. If it does not load, the feeds in use stay and `load_error` in `/transit/feeds` has the reason. Most feeds cover a few weeks, and a departure outside their dates answers 400 with those dates.
 
 ### Docker
 
@@ -116,7 +116,7 @@ docker run -p 3000:3000 -v "$PWD/data:/data" ghcr.io/geolang/itinera:latest
 | `GET /route?from=lat,lon&to=lat,lon` | Shortest route with turn-by-turn steps |
 | `GET /nearest?lat=...&lon=...` | Nearest graph node |
 | `GET /isochrone?lat=...&lon=...&max_seconds=...` | Reachability polygon |
-| `GET /transit/plan?from=lat,lon&to=lat,lon&departure=...` | Trips by public transit leaving at a local time |
+| `GET /transit/plan?from=lat,lon&to=lat,lon&departure=...` | Trips by public transit leaving at a local time, or with `arrival` arriving by one |
 | `GET /transit/feeds` | Loaded GTFS feeds, their dates and skipped rows |
 | `POST /match` | Snap a GPS trace to the road network |
 | `POST /delivery/optimize` | Stop ordering over great-circle distances at a fixed 30 km/h, not road distances |
@@ -135,7 +135,7 @@ The full request and response shapes are in [docs/openapi.yaml](docs/openapi.yam
 - `algorithm`, `/route` only: `astar` (default), `dijkstra`, `ch`.
 - `concavity`, `/isochrone` only: `2.0` (default), zero or greater. Lower values follow the road network more closely, infinity gives a convex boundary.
 
-**Public transit:** `/transit/plan` returns every journey for which no other one arrives as early with as few rides, ordered by arrival. `max_walk_s` (default 900, at most 1800) limits the first and the last walk. Walks between stops take at most 10 minutes, and a change takes 60 s on top of the walk. Walking uses roads only, see [Routing Profiles](#routing-profiles). `transfers.txt` rows for a route or a trip and `stop_times.txt` rows with a pickup window are skipped, and so are trips with one stop. They are counted in `/transit/feeds`. Any other row that cannot be read fails the load, and `load_error` in `/transit/feeds` has the file and the line.
+**Public transit:** `/transit/plan` returns every journey for which no other one leaves as late and arrives as early with as few rides, ordered by arrival, or by departure with the latest first for `arrival`. `window_minutes` is 1 to 120. A journey in the window is left out when one that leaves later, also after the window, arrives as early with as few rides. `max_walk_s` (default 900, at most 1800) limits the first and the last walk. Walks between stops take at most 10 minutes, and a change takes 60 s on top of the walk. Platforms of one station are at least 120 s apart. Walking uses roads only, see [Routing Profiles](#routing-profiles). `transfers.txt` rows for a route or a trip and `stop_times.txt` rows with a pickup window are skipped, and so are trips with one stop. They are counted in `/transit/feeds`. Any other row that cannot be read fails the load, and `load_error` in `/transit/feeds` has the file and the line.
 
 **Authentication:** with `ITINERA_JWT_SECRET` set, every endpoint except `/health`, `/healthz`, `/readyz` and `/metrics` needs an `Authorization: Bearer` header holding an HS256 JWT signed with that secret, carrying `sub`, `exp` and `role` claims. With the variable unset the server answers every request. `docker-compose.yml` sets it to `change-me-in-production`.
 

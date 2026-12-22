@@ -1013,6 +1013,7 @@ dependencies = [
  "itinera-osm",
  "itinera-server",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

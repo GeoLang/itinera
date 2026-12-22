@@ -61,6 +61,20 @@ pub(crate) struct StopPattern {
     pub stops: Vec<PatternStop>,
 }
 
+impl StopPattern {
+    pub fn mirrored(&self) -> Self {
+        let stops = self.stops.iter().rev().map(|stop| PatternStop {
+            pickup_type: stop.drop_off_type,
+            drop_off_type: stop.pickup_type,
+            ..*stop
+        });
+        Self {
+            stops: stops.collect(),
+            ..*self
+        }
+    }
+}
+
 pub(crate) struct PatternStop {
     pub stop: u32,
     pub pickup_type: u8,

@@ -2,7 +2,7 @@ use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 
-use crate::timetable::{StopTime, Timetable, Trip};
+use crate::timetable::{StopPattern, StopTime, Timetable, Trip};
 
 pub(crate) const SECONDS_PER_DAY: i32 = 86_400;
 
@@ -15,6 +15,7 @@ pub(crate) struct DayTimetable {
     lines_at_stop: Vec<LineAtStop>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Line {
     pub pattern: u32,
     pub stop_count: usize,
@@ -49,11 +50,11 @@ pub(crate) fn seconds_between(start: Timestamp, end: Timestamp) -> i32 {
 impl DayTimetable {
     pub fn build(timetable: &Timetable, date: Date) -> Self {
         let start = timestamp(&timetable.time_zone, date.at(0, 0, 0, 0));
-        let next_day = timestamp(
-            &timetable.time_zone,
-            date.saturating_add(1.day()).at(0, 0, 0, 0),
-        );
-        let last_departure_s = seconds_between(start, next_day) + SECONDS_PER_DAY;
+        let midnight_s = |days: i64| {
+            let midnight = date.saturating_add(days.days()).at(0, 0, 0, 0);
+            seconds_between(start, timestamp(&timetable.time_zone, midnight))
+        };
+        let last_departure_s = midnight_s(2).max(midnight_s(1) + SECONDS_PER_DAY);
 
         let mut trips_by_pattern: Vec<Vec<TripOnDay>> = Vec::new();
         trips_by_pattern.resize_with(timetable.patterns.len(), Vec::new);
@@ -100,8 +101,36 @@ impl DayTimetable {
                 day.add_line(timetable, pattern, &line);
             }
         }
-        day.index_lines_at_stops(timetable);
+        day.index_lines_at_stops(&timetable.patterns, timetable.stops.len());
         day
+    }
+
+    pub fn mirrored(&self, mirrored_patterns: &[StopPattern]) -> Self {
+        let mut mirrored = Self {
+            start: self.start,
+            lines: self.lines.clone(),
+            trips: Vec::with_capacity(self.trips.len()),
+            stop_times: Vec::with_capacity(self.stop_times.len()),
+            first_line_at_stop: Vec::new(),
+            lines_at_stop: Vec::new(),
+        };
+        for line in &self.lines {
+            let trips = &self.trips[line.first_trip..][..line.trip_count];
+            mirrored.trips.extend(trips.iter().rev());
+            let stop_times =
+                &self.stop_times[line.first_stop_time..][..line.trip_count * line.stop_count];
+            let negated = stop_times.iter().rev().map(|time| StopTime {
+                arrival_s: -time.departure_s,
+                departure_s: -time.arrival_s,
+            });
+            mirrored.stop_times.extend(negated);
+        }
+        mirrored.index_lines_at_stops(mirrored_patterns, self.stop_count());
+        mirrored
+    }
+
+    pub fn stop_count(&self) -> usize {
+        self.first_line_at_stop.len() - 1
     }
 
     fn add_line(&mut self, timetable: &Timetable, pattern: u32, trips: &[TripOnDay]) {
@@ -118,10 +147,10 @@ impl DayTimetable {
         }
     }
 
-    fn index_lines_at_stops(&mut self, timetable: &Timetable) {
-        let mut lines_at: Vec<Vec<LineAtStop>> = vec![Vec::new(); timetable.stops.len()];
+    fn index_lines_at_stops(&mut self, patterns: &[StopPattern], stop_count: usize) {
+        let mut lines_at: Vec<Vec<LineAtStop>> = vec![Vec::new(); stop_count];
         for (line_index, line) in self.lines.iter().enumerate() {
-            let pattern = &timetable.patterns[line.pattern as usize];
+            let pattern = &patterns[line.pattern as usize];
             for (position, pattern_stop) in pattern.stops.iter().enumerate() {
                 lines_at[pattern_stop.stop as usize].push(LineAtStop {
                     line: line_index,

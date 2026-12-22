@@ -1,39 +1,62 @@
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use itinera_graph::{Coord, Graph};
+use jiff::ToSpan;
 use jiff::civil::{Date, DateTime};
 
-use crate::day_timetable::{DayTimetable, seconds_between, timestamp};
+use crate::day_timetable::{DayTimetable, SECONDS_PER_DAY, seconds_between, timestamp};
 use crate::error::{FeedError, TransitError};
 use crate::feed::read_feeds;
 use crate::journey::{Journey, JourneyBuilder};
-use crate::raptor::{Ends, Search};
-use crate::stop_walks::{Place, StopWalks, direct_walk_s};
-use crate::timetable::{Feed, Timetable};
+use crate::raptor::{Ends, FastestRides, Search};
+use crate::stop_walks::{Changes, Place, StopWalks, direct_walk_s};
+use crate::timetable::{Feed, StopPattern, Timetable};
 
 pub const DEFAULT_MAX_WALK_S: u32 = 900;
 const LONGEST_MAX_WALK_S: u32 = 1800;
+const LONGEST_WINDOW_MINUTES: u32 = 120;
 const DAYS_IN_CACHE: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct TripRequest {
     pub from: Coord,
     pub to: Coord,
-    pub departure: DateTime,
+    pub time: TripTime,
     pub max_walk_s: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum TripTime {
+    DepartAt(DateTime),
+    DepartWithin { from: DateTime, minutes: u32 },
+    ArriveBy(DateTime),
+}
+
+impl TripTime {
+    fn local_time(self) -> DateTime {
+        match self {
+            Self::DepartAt(time) | Self::DepartWithin { from: time, .. } | Self::ArriveBy(time) => {
+                time
+            }
+        }
+    }
 }
 
 struct CachedDay {
     date: Date,
-    timetable: Arc<OnceLock<DayTimetable>>,
+    timetable: OnceLock<DayTimetable>,
+    mirrored: OnceLock<DayTimetable>,
 }
 
 pub struct TransitNetwork {
     pub(crate) timetable: Timetable,
     pub(crate) walks: StopWalks,
-    days: Mutex<VecDeque<CachedDay>>,
+    pub(crate) mirrored_patterns: Vec<StopPattern>,
+    pub(crate) mirrored_changes: Changes,
+    days: Mutex<VecDeque<Arc<CachedDay>>>,
 }
 
 pub fn parse_local_time(text: &str) -> Result<DateTime, String> {
@@ -42,7 +65,7 @@ pub fn parse_local_time(text: &str) -> Result<DateTime, String> {
         .find_map(|format| DateTime::strptime(format, text).ok())
         .ok_or_else(|| {
             format!(
-                "invalid departure '{text}', expected a local time without an offset like 2026-12-22T08:30"
+                "invalid time '{text}', expected a local time without an offset like 2026-12-22T08:30"
             )
         })
 }
@@ -52,6 +75,12 @@ impl TransitNetwork {
         let mut timetable = read_feeds(paths)?;
         let walks = StopWalks::build(&mut timetable, graph)?;
         Ok(Self {
+            mirrored_patterns: timetable
+                .patterns
+                .iter()
+                .map(StopPattern::mirrored)
+                .collect(),
+            mirrored_changes: walks.changes.mirrored(),
             timetable,
             walks,
             days: Mutex::new(VecDeque::new()),
@@ -78,41 +107,106 @@ impl TransitNetwork {
                 limit: LONGEST_MAX_WALK_S,
             });
         }
+        if let TripTime::DepartWithin { minutes, .. } = request.time
+            && !(1..=LONGEST_WINDOW_MINUTES).contains(&minutes)
+        {
+            return Err(TransitError::WindowOutOfRange {
+                requested: minutes,
+                limit: LONGEST_WINDOW_MINUTES,
+            });
+        }
         let snap = |label: &str, coord: Coord| {
             Place::snap(graph, label, coord).map_err(TransitError::OutsideRoadNetwork)
         };
         let origin = snap("origin", request.from)?;
         let destination = snap("destination", request.to)?;
-        self.check_service_dates(request.departure.date())?;
+        let local_time = request.time.local_time();
+        self.check_service_dates(local_time.date())?;
 
+        let first_date = match request.time {
+            TripTime::DepartAt(_) | TripTime::DepartWithin { .. } => local_time.date(),
+            TripTime::ArriveBy(_) => local_time.date().saturating_sub(1.day()),
+        };
+        let cached_day = self.day(first_date);
+        let day = cached_day
+            .timetable
+            .get_or_init(|| DayTimetable::build(&self.timetable, first_date));
         // times skipped when clocks go forward move into the next hour, which is still this date
-        let departure = timestamp(&self.timetable.time_zone, request.departure);
-        let day = self.day(request.departure.date());
-        let day =
-            day.get_or_init(|| DayTimetable::build(&self.timetable, request.departure.date()));
+        let time_s = seconds_between(day.start, timestamp(&self.timetable.time_zone, local_time));
+
         let access = self.walks.stops_within(graph, &origin, request.max_walk_s);
         let egress = self
             .walks
             .stops_within(graph, &destination, request.max_walk_s);
-        let journeys = JourneyBuilder {
-            search: Search {
-                timetable: &self.timetable,
-                day,
-                walks: &self.walks,
-            },
+        let search = Search {
+            patterns: &self.timetable.patterns,
+            day,
+            changes: &self.walks.changes,
+        };
+        let ends = Ends {
+            access: &access,
+            egress: &egress,
+            direct_walk_s: direct_walk_s(graph, &origin, &destination, request.max_walk_s),
+            departure_s: time_s,
+            latest_arrival_s: time_s + SECONDS_PER_DAY,
+        };
+        let fastest = match request.time {
+            TripTime::DepartAt(_) => search.fastest_rides(&ends),
+            TripTime::DepartWithin { minutes, .. } => {
+                search.fastest_rides_in_window(&ends, minutes.cast_signed() * 60)
+            }
+            TripTime::ArriveBy(_) => {
+                let mirrored_day = cached_day
+                    .mirrored
+                    .get_or_init(|| day.mirrored(&self.mirrored_patterns));
+                let mirrored = Search {
+                    patterns: &self.mirrored_patterns,
+                    day: mirrored_day,
+                    changes: &self.mirrored_changes,
+                };
+                rides_arriving_by(time_s, &search, &mirrored, &ends)
+            }
+        };
+
+        let builder = JourneyBuilder {
+            timetable: &self.timetable,
+            walks: &self.walks,
+            search,
             graph,
             origin: &origin,
             destination: &destination,
-            ends: Ends {
-                access: &access,
-                egress: &egress,
-                departure_s: seconds_between(day.start, departure),
-                direct_walk_s: direct_walk_s(graph, &origin, &destination, request.max_walk_s),
-            },
+            access: &access,
+            egress: &egress,
+        };
+        let mut journeys: Vec<Journey> = fastest
+            .into_iter()
+            .map(|fastest| builder.journey(fastest))
+            .collect();
+        journeys.extend(ends.direct_walk_s.map(|walk_s| {
+            let departure_s = match request.time {
+                TripTime::ArriveBy(_) => time_s - walk_s.cast_signed(),
+                TripTime::DepartAt(_) | TripTime::DepartWithin { .. } => time_s,
+            };
+            builder.walk_all_the_way(departure_s, walk_s)
+        }));
+        match request.time {
+            TripTime::ArriveBy(_) => {
+                journeys.sort_by_key(|journey| Reverse(journey.departure.timestamp()));
+            }
+            TripTime::DepartAt(_) | TripTime::DepartWithin { .. } => {
+                journeys.sort_by_key(|journey| {
+                    (journey.arrival.timestamp(), journey.departure.timestamp())
+                });
+            }
         }
-        .journeys();
         if journeys.is_empty() {
-            return Err(TransitError::NoJourney);
+            return Err(match request.time {
+                TripTime::DepartAt(_) => TransitError::NoJourney,
+                TripTime::DepartWithin { minutes, .. } => {
+                    TransitError::NoJourneyInWindow { minutes }
+                }
+                TripTime::ArriveBy(_) => TransitError::NoJourneyBeforeArrival,
+            });
         }
         Ok(journeys)
     }
@@ -135,18 +229,51 @@ impl TransitNetwork {
         })
     }
 
-    fn day(&self, date: Date) -> Arc<OnceLock<DayTimetable>> {
+    fn day(&self, date: Date) -> Arc<CachedDay> {
         let mut days = self.days.lock().expect("no code panics with this lock");
         let cached = days.iter().position(|day| day.date == date);
         let day = cached
             .and_then(|position| days.remove(position))
-            .unwrap_or_else(|| CachedDay {
-                date,
-                timetable: Arc::new(OnceLock::new()),
+            .unwrap_or_else(|| {
+                Arc::new(CachedDay {
+                    date,
+                    timetable: OnceLock::new(),
+                    mirrored: OnceLock::new(),
+                })
             });
-        let timetable = day.timetable.clone();
-        days.push_front(day);
+        days.push_front(day.clone());
         days.truncate(DAYS_IN_CACHE);
-        timetable
+        day
     }
+}
+
+pub(crate) fn rides_arriving_by(
+    arrival_s: i32,
+    search: &Search,
+    mirrored: &Search,
+    ends: &Ends,
+) -> Vec<FastestRides> {
+    let backwards = Ends {
+        access: ends.egress,
+        egress: ends.access,
+        departure_s: -arrival_s,
+        latest_arrival_s: SECONDS_PER_DAY - arrival_s,
+        ..*ends
+    };
+    mirrored
+        .fastest_rides(&backwards)
+        .iter()
+        .map(|latest| {
+            let forwards = Ends {
+                departure_s: -latest.arrival_s,
+                latest_arrival_s: arrival_s,
+                ..*ends
+            };
+            search
+                .fastest_rides(&forwards)
+                .into_iter()
+                .next()
+                .expect("the mirrored search found rides from this departure to this arrival")
+        })
+        .collect()
 }

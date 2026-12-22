@@ -4,10 +4,10 @@ use itinera_core::RouteStep;
 use itinera_graph::{Coord, Graph};
 use jiff::{ToSpan, ZonedDateTime};
 
-use crate::raptor::{Ends, Ride, Search};
+use crate::raptor::{FastestRides, Ride, Search};
 use crate::ride_line::ride_line;
-use crate::stop_walks::{Place, StopWalk};
-use crate::timetable::{PatternStop, Route, StopTime};
+use crate::stop_walks::{Place, StopWalk, StopWalks};
+use crate::timetable::{PatternStop, Route, StopTime, Timetable};
 
 #[derive(Debug)]
 pub struct Journey {
@@ -93,36 +93,33 @@ impl Journey {
 }
 
 pub(crate) struct JourneyBuilder<'request> {
+    pub timetable: &'request Timetable,
+    pub walks: &'request StopWalks,
     pub search: Search<'request>,
     pub graph: &'request Graph,
     pub origin: &'request Place,
     pub destination: &'request Place,
-    pub ends: Ends<'request>,
+    pub access: &'request [StopWalk],
+    pub egress: &'request [StopWalk],
 }
 
 impl JourneyBuilder<'_> {
-    pub fn journeys(&self) -> Vec<Journey> {
-        let mut journeys: Vec<Journey> = self
-            .search
-            .fastest_rides(&self.ends)
-            .into_iter()
-            .map(|rides| self.journey(&self.with_shortest_walks(rides)))
-            .collect();
-        journeys.reverse();
-        if let Some(walk_s) = self.ends.direct_walk_s {
-            let departure_s = self.ends.departure_s;
-            let arrival_s = departure_s + walk_s.cast_signed();
-            let walk = self.walk_leg(departure_s, arrival_s, self.origin, self.destination);
-            journeys.push(Journey {
-                departure: self.time(departure_s),
-                arrival: self.time(arrival_s),
-                legs: vec![Leg::Walk(walk)],
-            });
+    pub fn walk_all_the_way(&self, departure_s: i32, walk_s: u32) -> Journey {
+        let arrival_s = departure_s + walk_s.cast_signed();
+        let walk = self.walk_leg(departure_s, arrival_s, self.origin, self.destination);
+        Journey {
+            departure: self.time(departure_s),
+            arrival: self.time(arrival_s),
+            legs: vec![Leg::Walk(walk)],
         }
-        journeys
     }
 
-    fn with_shortest_walks(&self, mut rides: Vec<Ride>) -> Vec<Ride> {
+    pub fn journey(&self, fastest: FastestRides) -> Journey {
+        let FastestRides {
+            departure_s,
+            mut rides,
+            ..
+        } = fastest;
         for change in 1..rides.len() {
             let (first, second) = (rides[change - 1], rides[change]);
             let shortest = self
@@ -134,11 +131,11 @@ impl JourneyBuilder<'_> {
         }
         let first = rides[0];
         rides[0].board = self
-            .first_boardings(first)
+            .first_boardings(first, departure_s)
             .max_by_key(|boarding| boarding.leave_s)
             .expect("the search found one stop to board at")
             .board;
-        rides
+        self.journey_with(&rides)
     }
 
     fn possible_changes(&self, first: Ride, second: Ride) -> impl Iterator<Item = PossibleChange> {
@@ -151,8 +148,8 @@ impl JourneyBuilder<'_> {
                 let stop = first_stops[alight].stop as usize;
                 let arrival_s = self.stop_time(first, alight).arrival_s;
                 self.search
-                    .walks
-                    .changes_from(stop)
+                    .changes
+                    .leaving(stop)
                     .iter()
                     .flat_map(move |change| {
                         let ready_s = arrival_s + change.ready_after_s.cast_signed();
@@ -171,27 +168,27 @@ impl JourneyBuilder<'_> {
             })
     }
 
-    fn first_boardings(&self, ride: Ride) -> impl Iterator<Item = FirstBoarding> {
+    fn first_boardings(&self, ride: Ride, departure_s: i32) -> impl Iterator<Item = FirstBoarding> {
         let stops = self.pattern_stops(ride);
         (0..ride.alight)
             .filter(|&board| stops[board].allows_boarding())
             .filter_map(move |board| {
-                let walk_s = walk_s(self.ends.access, stops[board].stop)?;
+                let walk_s = walk_s(self.access, stops[board].stop)?;
                 let leave_s = self.stop_time(ride, board).departure_s - walk_s;
-                (leave_s >= self.ends.departure_s).then_some(FirstBoarding { board, leave_s })
+                (leave_s >= departure_s).then_some(FirstBoarding { board, leave_s })
             })
     }
 
     fn pattern_stops(&self, ride: Ride) -> &[PatternStop] {
         let line = &self.search.day.lines[ride.line];
-        &self.search.timetable.patterns[line.pattern as usize].stops
+        &self.search.patterns[line.pattern as usize].stops
     }
 
     fn stop_time(&self, ride: Ride, position: usize) -> StopTime {
         self.search.day.stop_time(ride.line, ride.trip, position)
     }
 
-    fn journey(&self, rides: &[Ride]) -> Journey {
+    fn journey_with(&self, rides: &[Ride]) -> Journey {
         let stop_at = |ride: Ride, position: usize| self.pattern_stops(ride)[position].stop;
         let (first, last) = (rides[0], rides[rides.len() - 1]);
         let first_stop = stop_at(first, first.board);
@@ -199,11 +196,11 @@ impl JourneyBuilder<'_> {
         let boarding_s = self.stop_time(first, first.board).departure_s;
         let alighting_s = self.stop_time(last, last.alight).arrival_s;
         let departure_s = boarding_s
-            - walk_s(self.ends.access, first_stop).expect("the first stop is in walking distance");
+            - walk_s(self.access, first_stop).expect("the first stop is in walking distance");
         let arrival_s = alighting_s
-            + walk_s(self.ends.egress, last_stop).expect("the last stop is in walking distance");
+            + walk_s(self.egress, last_stop).expect("the last stop is in walking distance");
 
-        let place = |stop: u32| self.search.walks.place(stop as usize);
+        let place = |stop: u32| self.walks.place(stop as usize);
         let mut legs = Vec::new();
         if boarding_s > departure_s {
             let mut walk = self.walk_leg(departure_s, boarding_s, self.origin, place(first_stop));
@@ -232,9 +229,10 @@ impl JourneyBuilder<'_> {
     }
 
     fn change_leg(&self, start_s: i32, from: u32, to: u32) -> Option<WalkLeg> {
-        let walks = self.search.walks;
+        let walks = self.walks;
         let change = walks
-            .changes_from(from as usize)
+            .changes
+            .leaving(from as usize)
             .iter()
             .find(|change| change.to == to)
             .expect("the change is one of the changes from this stop");
@@ -243,7 +241,7 @@ impl JourneyBuilder<'_> {
         }
         let end_s = start_s + change.walk_s.cast_signed();
         let (from_end, to_end) = (self.named_place(from), self.named_place(to));
-        let station = |stop: u32| self.search.timetable.stops[stop as usize].station;
+        let station = |stop: u32| self.timetable.stops[stop as usize].station;
         if station(from).is_some() && station(from) == station(to) {
             return Some(WalkLeg {
                 departure: self.time(start_s),
@@ -281,8 +279,8 @@ impl JourneyBuilder<'_> {
     }
 
     fn ride_leg(&self, ride: Ride) -> RideLeg {
-        let Search { timetable, day, .. } = &self.search;
-        let trip = day.trip(timetable, ride.line, ride.trip);
+        let timetable = self.timetable;
+        let trip = self.search.day.trip(timetable, ride.line, ride.trip);
         let pattern = &timetable.patterns[trip.pattern as usize];
         let (board, alight) = (&pattern.stops[ride.board], &pattern.stops[ride.alight]);
         let stops_between = (ride.board + 1..ride.alight)
@@ -307,7 +305,7 @@ impl JourneyBuilder<'_> {
     }
 
     fn named_place(&self, stop: u32) -> NamedPlace {
-        let stop = &self.search.timetable.stops[stop as usize];
+        let stop = &self.timetable.stops[stop as usize];
         NamedPlace {
             name: stop.name.clone(),
             coord: stop.coord,
@@ -316,7 +314,7 @@ impl JourneyBuilder<'_> {
 
     fn time(&self, seconds: i32) -> ZonedDateTime {
         (self.search.day.start + i64::from(seconds).seconds())
-            .to_zoned_datetime(self.search.timetable.time_zone.clone())
+            .to_zoned_datetime(self.timetable.time_zone.clone())
     }
 }
 

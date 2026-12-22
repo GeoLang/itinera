@@ -1,4 +1,5 @@
-use std::time::Instant;
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 
@@ -86,10 +87,16 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+async fn main() -> ExitCode {
+    if let Err(error) = run(Cli::parse().command).await {
+        eprintln!("Error: {error}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
 
-    match cli.command {
+async fn run(command: Commands) -> Result<(), Box<dyn std::error::Error>> {
+    match command {
         Commands::Import { input, output } => {
             let start = Instant::now();
             println!("Importing OSM data from: {input}");
@@ -179,7 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             if let Some(directory) = gtfs {
-                state = state.with_feeds_loading_from(&directory)?;
+                state = state.with_feeds_loading_from(&directory, Duration::from_mins(1))?;
             }
 
             let app = itinera_server::router(state);
@@ -250,12 +257,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
             let elapsed = start.elapsed();
 
-            println!(
+            eprintln!(
                 "Isochrone ({max_seconds}s budget, {:.3}ms):",
                 elapsed.as_secs_f64() * 1000.0
             );
-            println!("  Reachable nodes: {}", result.nodes.len());
-            println!("  Boundary points: {}", result.boundary.len());
+            eprintln!("  Reachable nodes: {}", result.nodes.len());
+            eprintln!("  Boundary points: {}", result.boundary.len());
 
             let geojson = serde_json::json!({
                 "type": "Feature",

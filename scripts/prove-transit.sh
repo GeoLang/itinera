@@ -33,7 +33,23 @@ until curl -fsS "http://$bind/transit/feeds" 2>/dev/null; do
     sleep 1
 done
 echo
-curl -fsS "http://$bind/transit/plan?from=43.6453,-79.3806&to=43.7615,-79.4111&departure=2026-12-22T08:30" >/dev/null
+plan() {
+    curl -fsS "http://$bind/transit/plan?from=43.6453,-79.3806&to=43.7615,-79.4111&$1" >/dev/null
+}
+wait_for_load_error() {
+    until curl -fsS "http://$bind/transit/feeds" | grep -q "\"load_error\":$1"; do sleep 1; done
+}
+plan departure=2026-12-22T08:30
+plan "departure=2026-12-22T08:30&window_minutes=120"
+plan arrival=2026-12-22T08:30
+head -c 1000000 "$ITINERA_TRANSIT_PROOF_DATA/toronto.zip" >"$feeds/toronto.part"
+mv "$feeds/toronto.part" "$feeds/toronto.zip"
+wait_for_load_error '"'
+plan arrival=2026-12-22T08:30
+cp "$ITINERA_TRANSIT_PROOF_DATA/toronto.zip" "$feeds/toronto.part"
+mv "$feeds/toronto.part" "$feeds/toronto.zip"
+wait_for_load_error null
+plan arrival=2026-12-22T08:30
 peak_kb=$(awk '/^VmHWM:/ {print $2}' "/proc/$server/status")
-echo "server with the toronto graph and feed, peak memory $((peak_kb / 1024)) MB"
+echo "server with the toronto graph and a replaced feed, peak memory $((peak_kb / 1024)) MB"
 test "$peak_kb" -lt 1048576

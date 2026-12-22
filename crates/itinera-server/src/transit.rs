@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -6,12 +6,12 @@ use axum::response::Json;
 use itinera_graph::Coord;
 use itinera_transit::{
     DEFAULT_MAX_WALK_S, Feed, Journey, Leg, NamedPlace, RideLeg, TransitError, TransitNetwork,
-    TripRequest, WalkLeg, local_time_with_offset, parse_local_time,
+    TripRequest, TripTime, WalkLeg, local_time_with_offset, parse_local_time,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::handlers::{ErrorResponse, StepResponse, bad_request, parse_coord, run_with_permit};
-use crate::state::{AppState, TransitLoad};
+use crate::state::{AppState, TransitFeeds};
 
 type Failure = (StatusCode, Json<ErrorResponse>);
 
@@ -19,8 +19,28 @@ type Failure = (StatusCode, Json<ErrorResponse>);
 pub(crate) struct PlanQuery {
     from: String,
     to: String,
-    departure: String,
+    departure: Option<String>,
+    window_minutes: Option<u32>,
+    arrival: Option<String>,
     max_walk_s: Option<u32>,
+}
+
+impl PlanQuery {
+    fn time(&self) -> Result<TripTime, String> {
+        match (&self.departure, self.window_minutes, &self.arrival) {
+            (Some(departure), None, None) => Ok(TripTime::DepartAt(parse_local_time(departure)?)),
+            (Some(departure), Some(minutes), None) => Ok(TripTime::DepartWithin {
+                from: parse_local_time(departure)?,
+                minutes,
+            }),
+            (None, None, Some(arrival)) => Ok(TripTime::ArriveBy(parse_local_time(arrival)?)),
+            (None, Some(_), Some(_)) => {
+                Err("window_minutes needs departure, not arrival".to_string())
+            }
+            (None, _, None) => Err("departure or arrival is missing".to_string()),
+            (Some(_), _, Some(_)) => Err("give departure or arrival, not both".to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -133,19 +153,22 @@ struct RouteResponse {
 pub(crate) async fn transit_feeds(
     State(state): State<AppState>,
 ) -> Result<Json<FeedsResponse>, Failure> {
-    let Some(load) = &state.transit else {
+    let Some(transit) = &state.transit else {
         return Ok(Json(FeedsResponse::default()));
     };
-    Ok(Json(match load.get().ok_or_else(still_loading)? {
-        Ok(network) => FeedsResponse {
-            timezone: Some(network.time_zone_name().to_string()),
-            load_error: None,
-            feeds: network.feeds().iter().map(FeedResponse::from).collect(),
-        },
-        Err(error) => FeedsResponse {
-            load_error: Some(error.clone()),
-            ..FeedsResponse::default()
-        },
+    let transit = transit.read().expect("no code panics with this lock");
+    if transit.network.is_none() && transit.load_error.is_none() {
+        return Err(still_loading());
+    }
+    let network = transit.network.as_deref();
+    Ok(Json(FeedsResponse {
+        timezone: network.map(|network| network.time_zone_name().to_string()),
+        load_error: transit.load_error.clone(),
+        feeds: network
+            .into_iter()
+            .flat_map(TransitNetwork::feeds)
+            .map(FeedResponse::from)
+            .collect(),
     }))
 }
 
@@ -154,31 +177,32 @@ pub(crate) async fn transit_plan(
     Query(params): Query<PlanQuery>,
 ) -> Result<Json<PlanResponse>, Failure> {
     ::metrics::counter!("itinera_transit_plan_requests").increment(1);
-    let load = state
+    let transit = state
         .transit
-        .clone()
+        .as_deref()
         .ok_or_else(|| bad_request("no transit feed is loaded".to_string()))?;
-    loaded_network(&load)?;
+    let network = loaded_network(transit)?;
     let request = TripRequest {
         from: parse_coord(&params.from).map_err(bad_request)?,
         to: parse_coord(&params.to).map_err(bad_request)?,
-        departure: parse_local_time(&params.departure).map_err(bad_request)?,
+        time: params.time().map_err(bad_request)?,
         max_walk_s: params.max_walk_s.unwrap_or(DEFAULT_MAX_WALK_S),
     };
 
     let graph = state.graph.clone();
     let journeys = run_with_permit(&state.routing_permits, move || {
-        loaded_network(&load)?
-            .plan(&graph, &request)
-            .map_err(|error| {
-                let status = match error {
-                    TransitError::NoJourney => StatusCode::NOT_FOUND,
-                    TransitError::OutsideRoadNetwork(_)
-                    | TransitError::WalkTooLong { .. }
-                    | TransitError::OutsideServiceDates { .. } => StatusCode::BAD_REQUEST,
-                };
-                failure(status, error.to_string())
-            })
+        network.plan(&graph, &request).map_err(|error| {
+            let status = match error {
+                TransitError::NoJourney
+                | TransitError::NoJourneyInWindow { .. }
+                | TransitError::NoJourneyBeforeArrival => StatusCode::NOT_FOUND,
+                TransitError::OutsideRoadNetwork(_)
+                | TransitError::WalkTooLong { .. }
+                | TransitError::WindowOutOfRange { .. }
+                | TransitError::OutsideServiceDates { .. } => StatusCode::BAD_REQUEST,
+            };
+            failure(status, error.to_string())
+        })
     })
     .await?;
 
@@ -198,16 +222,18 @@ fn still_loading() -> Failure {
     )
 }
 
-fn loaded_network(load: &Arc<TransitLoad>) -> Result<&TransitNetwork, Failure> {
-    load.get()
-        .ok_or_else(still_loading)?
-        .as_ref()
-        .map_err(|error| {
-            failure(
-                StatusCode::SERVICE_UNAVAILABLE,
-                format!("the transit feeds could not be loaded: {error}"),
-            )
-        })
+fn loaded_network(transit: &RwLock<TransitFeeds>) -> Result<Arc<TransitNetwork>, Failure> {
+    let transit = transit.read().expect("no code panics with this lock");
+    if let Some(network) = &transit.network {
+        return Ok(network.clone());
+    }
+    Err(match &transit.load_error {
+        Some(error) => failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the transit feeds could not be loaded: {error}"),
+        ),
+        None => still_loading(),
+    })
 }
 
 impl From<&Feed> for FeedResponse {
@@ -328,7 +354,7 @@ mod tests {
     #[tokio::test]
     async fn transit_answers_503_until_the_feeds_are_loaded() {
         let mut state = AppState::new(Graph::build(Vec::new(), Vec::new()), SpeedProfile::car());
-        state.transit = Some(Arc::new(TransitLoad::new()));
+        state.transit = Some(Arc::default());
 
         for uri in [
             "/transit/feeds",

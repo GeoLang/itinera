@@ -83,8 +83,11 @@ Measured on spark1, an aarch64 machine, in a container with 4 cores, with
 | Peak memory with the road graph alone | 182 MB |
 | Peak memory with the feed, after 1,000 plans | 407 MB |
 | Peak memory of `itinera serve` with both | 590 MB |
+| Peak memory of `itinera serve` while the feed is replaced | 849 MB |
 | First plan of a date, which builds its timetable | 26 ms |
 | 1,000 plans inside the city | median 3.0 ms, 95th percentile 5.4 ms |
+| 1,000 plans with a one-hour window | median 23 ms, 95th percentile 50 ms |
+| 1,000 plans with an arrival time | median 4.6 ms, 95th percentile 10.3 ms |
 
 London has 4.5 million stop times on one day
 ([ULTRA, table 1](https://arxiv.org/pdf/1906.04832)), so 36 MB for that day.
@@ -203,7 +206,8 @@ time zone. That is midnight except on the days the clocks change.
 - Between stops: the same search from every stop, up to 600 s, run on all cores
   when a feed is loaded.
 - A change costs the walk plus 60 s, at one stop or between two.
-- Two platforms with the same `parent_station` are 120 s apart in phase 1. In
+- Two platforms with the same `parent_station` are 120 s apart in phase 1, or the
+  straight line at 5 km/h when that is longer. In
   Toronto's `pathways.txt` the walk between two platforms of one station has a
   median of 56 s and a 90th percentile of 128 s. Phase 4 replaces the constant
   with `pathways.txt` where a feed has it.
@@ -301,8 +305,7 @@ the flag when `/data/gtfs` has a zip.
 
 ## Replacing a feed
 
-In phase 1 a new zip needs a restart. In phase 2 the server compares the names,
-sizes and modified times of the zips every 60 s. On a change it loads a new
+The server compares the names, sizes and modified times of the zips every 60 s. On a change it loads a new
 `TransitNetwork` in the background and swaps the `Arc` in `AppState`. Requests
 in progress finish on the old one. A feed that fails to load is logged with the
 reason, the old one stays in use, and `GET /transit/feeds` returns the error.
@@ -368,7 +371,8 @@ returns an empty list.
 }
 ```
 
-Journeys are ordered by arrival. `steps` has the shape used in `/route`. The first
+Journeys are ordered by arrival, and with `arrival` by departure, the latest first,
+since clients show or save the first one. `steps` has the shape used in `/route`. The first
 departure is moved to the latest time that still catches the first ride. When
 the direct walk is within `max_walk_s`, it is returned as a journey with 0 rides.
 A ride's line is its part of the shape, cut by `shape_dist_traveled` or else at
@@ -390,9 +394,15 @@ after the outer ring.
 - A time range runs RAPTOR once per departure that can be caught in the window,
   latest first, and keeps the times between runs. This is rRAPTOR. A journey is
   returned when no other leaves as late, arrives as early and has as few rides.
+- The first run leaves one second after the window. Its journeys are not returned, but
+  they remove a trip in the window that a later one overtakes.
+- A direct walk is possible at every moment, so it is returned once, at `departure`.
+- Arrivals more than 24 hours after `departure` are dropped for the whole window.
 - Arrive-by runs the same search on a mirrored `DayTimetable`: times are negated,
   stop order is reversed, and boarding and alighting are swapped. A forward search
   from the departure it finds then removes needless waiting on the way.
+- The trips in the 24 hours before an arrival are in the `DayTimetable` of the date
+  before it, so that one is used, and its mirrored copy is cached with it.
 
 ## Phase 3: isochrones
 
@@ -513,8 +523,8 @@ Phase 1:
 
 Phase 2:
 
-- [ ] `window_minutes`, the mirrored timetable and `arrival`.
-- [ ] Feed replacement without a restart.
+- [x] `window_minutes`, the mirrored timetable and `arrival`.
+- [x] Feed replacement without a restart.
 - [ ] The panel controls and the tool's `arrival`.
 
 Phase 3:
@@ -581,7 +591,7 @@ Phase 1, `itinera-transit`:
 - [x] `transfers.txt` from C to D: type 1 catches the 08:23 trip and gives 08:33 at
       E, type 2 with 300 s gives the 08:32 trip and 08:42, type 3 leaves only route 3.
 - [x] Two platforms with one `parent_station` are 120 s apart, and the change needs
-      180 s.
+      180 s. Two that are 250 m apart are 180 s apart.
 - [x] An unknown `stop_id` on line 3 of `stop_times.txt` fails with the file, the line
       and the id. Two feeds in different zones fail. A feed with every stop
       outside the network fails.
@@ -612,9 +622,22 @@ Phase 1, real feeds, `scripts/prove-transit.sh`, run on the build machine:
 - [x] Toronto loads inside a 1 GB memory limit with the Toronto graph loaded, and the
       load time is printed.
 - [x] The median of 1,000 address-to-address plans in Toronto is under 100 ms.
-- [ ] 50 Toronto address pairs are planned here and in
-      [OpenTripPlanner](https://www.opentripplanner.org/) on the same feed and
-      extract. Each arrival that differs by more than 300 s is listed with its cause.
+- [x] 50 Toronto address pairs are planned here and in
+      [OpenTripPlanner](https://www.opentripplanner.org/) 2.10.0 on the same feed and
+      extract, with the same walking speed, change time and longest walks. Both answer
+      all 50. The median difference is 4 s, and 38 arrivals are within 300 s. The other 12:
+
+| Pairs | itinera arrives | Cause |
+|-------|-----------------|-------|
+| 17, 23, 38 | 323 to 457 s earlier | The walk between a platform and a stop on the street goes straight to the closest road. Through the station it is longer: 530 s for 55 s at Warden, 249 s for 103 s at Coxwell, 221 s for 93 s at Sheppard West. Phase 4 |
+| 21, 44 | 427 and 700 s earlier | The same between an address and a platform. Through the station it is over 15 minutes. Phase 4 |
+| 22, 49 | 415 and 504 s earlier | The fixed 120 s between platforms. `pathways.txt` gives 227 s at Kennedy and 287 s at Sheppard-Yonge. Phase 4 |
+| 20, 45 | 469 and 1,353 s earlier | OpenTripPlanner adds time at crossings, 68 s for 45 m and 197 s for 217 m, and misses the bus by 7 and 24 s. At 5 km/h the bus is caught |
+| 32 | 607 s later | The fixed 120 s between platforms. `pathways.txt` gives 59 s at St Clair. Phase 4 |
+| 37 | 406 s later | Route 9 becomes route 8 at Warden, an in-seat transfer, which is left out |
+| 40 | 499 s later | The last walk is 389 m on a footpath. By road it is 1,626 m, longer than `max_walk_s`. Phase 4 |
+
+      Every ride in the 50 trips is in the feed.
 
 Phase 1, ViewTopia and GeoLang:
 
@@ -633,13 +656,17 @@ Phase 1, ViewTopia and GeoLang:
 
 Phase 2:
 
-- [ ] A to C from 07:55 with a 30 minute window gives 08:00 to 08:20, 08:10 to 08:30
+- [x] A to C from 07:55 with a 30 minute window gives 08:00 to 08:20, 08:10 to 08:30
       and 08:20 to 08:40.
-- [ ] A to E arriving by 08:35 gives 08:00 to 08:34. By 08:45 it gives 08:00 to 08:34
+- [x] A to E arriving by 08:35 gives 08:00 to 08:34. By 08:45 it gives 08:00 to 08:34
       too, and not the 08:42 arrival with a longer wait at D.
-- [ ] On both real feeds, a one-hour window has the same journeys as 60 single
-      searches one minute apart, with the dominated ones removed.
-- [ ] Moving a new zip into the directory changes `version` in `/transit/feeds`. A
+- [x] On both real feeds, a one-hour window between 100 pairs of points has the same
+      journeys as the connection scan started at every minute, at every departure found and
+      one second after it. Journeys that leave after the window are left out of both.
+- [x] For the same pairs, the connection scan finds the same fewest rides and arrival from
+      each departure that an arrival time gives, and needs more rides, or finds nothing in
+      time, one second later.
+- [x] Moving a new zip into the directory changes `version` in `/transit/feeds`. A
       broken zip sets `load_error`, and plans still work.
 
 Phase 3:

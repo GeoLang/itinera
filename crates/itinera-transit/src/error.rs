@@ -75,6 +75,9 @@ pub enum TransitError {
     #[error("max_walk_s must be at most {limit}, got {requested}")]
     WalkTooLong { requested: u32, limit: u32 },
 
+    #[error("window_minutes must be from 1 to {limit}, got {requested}")]
+    WindowOutOfRange { requested: u32, limit: u32 },
+
     #[error("no service on {date}, the loaded feeds cover {first_date} to {last_date}")]
     OutsideServiceDates {
         date: Date,
@@ -84,4 +87,12 @@ pub enum TransitError {
 
     #[error("no trip found in the 24 hours after the departure")]
     NoJourney,
+
+    #[error(
+        "no trip leaves in the {minutes} minutes after the departure, or a later one arrives as early"
+    )]
+    NoJourneyInWindow { minutes: u32 },
+
+    #[error("no trip found in the 24 hours before the arrival")]
+    NoJourneyBeforeArrival,
 }

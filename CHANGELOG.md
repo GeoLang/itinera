@@ -7,6 +7,15 @@ All notable changes to this project will be documented in this file.
 - `itinera serve --gtfs <directory>` loads GTFS feeds, and `GET /transit/plan` plans trips by
   public transit leaving at a given time. `GET /transit/feeds` lists the feeds. The Docker image
   loads the zips in `/data/gtfs`.
+- `GET /transit/plan` takes `window_minutes` for every good departure in a time range, and `arrival`
+  in place of `departure` for the latest departures that arrive by a time.
+- The directory given with `--gtfs` is checked every minute, and a changed zip replaces the loaded
+  feeds without a restart. A zip that does not load is reported in `load_error`, and the old feeds
+  stay in use.
+- A change between two platforms of one station takes at least the straight line at walking speed.
+  It took 120 s for platforms up to 276 m apart.
+- `itinera isochrone` prints only GeoJSON to stdout, and its summary to stderr. A failing command
+  prints the error's message, such as the command that rebuilds an old graph file.
 
 ## [Unreleased] - 2026-12-21
 

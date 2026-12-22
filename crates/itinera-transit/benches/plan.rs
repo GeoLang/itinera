@@ -3,8 +3,9 @@ use std::time::{Duration, Instant};
 
 use itinera_graph::{Coord, Graph};
 use itinera_transit::{
-    DEFAULT_MAX_WALK_S, TransitError, TransitNetwork, TripRequest, parse_local_time,
+    DEFAULT_MAX_WALK_S, TransitError, TransitNetwork, TripRequest, TripTime, parse_local_time,
 };
+use jiff::civil::DateTime;
 
 const PLAN_COUNT: usize = 1_000;
 
@@ -42,36 +43,52 @@ fn main() {
         .collect();
     // a prime step spreads the pairs over the city, the same ones on every run
     let coord = |index: usize| in_the_city[index * 7_919 % in_the_city.len()];
-    let mut plan_times: Vec<Duration> = Vec::with_capacity(PLAN_COUNT);
-    let mut without_journey = 0;
-    for index in 0..PLAN_COUNT {
-        let hour = 6 + index % 17;
-        let request = TripRequest {
-            from: coord(2 * index),
-            to: coord(2 * index + 1),
-            departure: parse_local_time(&format!("2026-12-22T{hour:02}:{:02}", index % 60))
-                .unwrap(),
-            max_walk_s: DEFAULT_MAX_WALK_S,
-        };
-        let start = Instant::now();
-        let planned = network.plan(&graph, &request);
-        let elapsed = start.elapsed();
-        if index == 0 {
-            println!("first plan, which builds the day's timetable, {elapsed:.1?}");
+    type TripTimeFrom = fn(DateTime) -> TripTime;
+    let kinds: [(&str, TripTimeFrom); 3] = [
+        ("departures", TripTime::DepartAt),
+        ("one-hour windows", |from| TripTime::DepartWithin {
+            from,
+            minutes: 60,
+        }),
+        ("arrivals", TripTime::ArriveBy),
+    ];
+    for (kind, trip_time) in kinds {
+        let mut plan_times: Vec<Duration> = Vec::with_capacity(PLAN_COUNT);
+        let mut without_journey = 0;
+        for index in 0..PLAN_COUNT {
+            let hour = 6 + index % 17;
+            let local_time =
+                parse_local_time(&format!("2026-12-22T{hour:02}:{:02}", index % 60)).unwrap();
+            let request = TripRequest {
+                from: coord(2 * index),
+                to: coord(2 * index + 1),
+                time: trip_time(local_time),
+                max_walk_s: DEFAULT_MAX_WALK_S,
+            };
+            let start = Instant::now();
+            let planned = network.plan(&graph, &request);
+            let elapsed = start.elapsed();
+            if index == 0 {
+                println!("{kind}: first plan {elapsed:.1?}");
+            }
+            match planned {
+                Ok(_) => {}
+                Err(
+                    TransitError::NoJourney
+                    | TransitError::NoJourneyInWindow { .. }
+                    | TransitError::NoJourneyBeforeArrival,
+                ) => without_journey += 1,
+                Err(error) => panic!("{error}"),
+            }
+            plan_times.push(elapsed);
         }
-        match planned {
-            Ok(_) => {}
-            Err(TransitError::NoJourney) => without_journey += 1,
-            Err(error) => panic!("{error}"),
-        }
-        plan_times.push(elapsed);
+        plan_times.sort();
+        println!(
+            "{PLAN_COUNT} {kind}, median {:.1?}, 95th percentile {:.1?}, longest {:.1?}, {without_journey} without a journey, peak memory {} MB",
+            plan_times[PLAN_COUNT / 2],
+            plan_times[PLAN_COUNT * 95 / 100],
+            plan_times[PLAN_COUNT - 1],
+            peak_memory_mb()
+        );
     }
-    plan_times.sort();
-    println!(
-        "{PLAN_COUNT} plans, median {:.1?}, 95th percentile {:.1?}, longest {:.1?}, {without_journey} without a journey",
-        plan_times[PLAN_COUNT / 2],
-        plan_times[PLAN_COUNT * 95 / 100],
-        plan_times[PLAN_COUNT - 1]
-    );
-    println!("peak memory {} MB", peak_memory_mb());
 }

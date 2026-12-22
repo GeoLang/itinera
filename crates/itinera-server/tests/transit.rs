@@ -27,8 +27,12 @@ async fn get(state: &AppState, uri: &str) -> (StatusCode, Value) {
     (status, body)
 }
 
+const CHECK_EVERY: Duration = Duration::from_millis(20);
+
 async fn state_with_feeds(directory: &Path) -> AppState {
-    let state = state().with_feeds_loading_from(directory).unwrap();
+    let state = state()
+        .with_feeds_loading_from(directory, CHECK_EVERY)
+        .unwrap();
     while get(&state, "/transit/feeds").await.0 == StatusCode::SERVICE_UNAVAILABLE {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -125,6 +129,21 @@ async fn requests_that_cannot_be_planned_have_their_reason() {
             "2027-01-02",
         ),
         (
+            "&departure=2026-12-22T07:55&arrival=2026-12-22T08:35",
+            StatusCode::BAD_REQUEST,
+            "not both",
+        ),
+        (
+            "&arrival=2026-12-22T08:35&window_minutes=30",
+            StatusCode::BAD_REQUEST,
+            "window_minutes needs departure",
+        ),
+        (
+            "&departure=2026-12-22T07:55&window_minutes=121",
+            StatusCode::BAD_REQUEST,
+            "120",
+        ),
+        (
             "&departure=2026-12-22T07:55&max_walk_s=1801",
             StatusCode::BAD_REQUEST,
             "1800",
@@ -133,6 +152,16 @@ async fn requests_that_cannot_be_planned_have_their_reason() {
             "&departure=2026-12-25T23:55",
             StatusCode::NOT_FOUND,
             "no trip",
+        ),
+        (
+            "&departure=2026-12-22T07:00&window_minutes=30",
+            StatusCode::NOT_FOUND,
+            "30 minutes after the departure",
+        ),
+        (
+            "&arrival=2026-12-21T07:55",
+            StatusCode::NOT_FOUND,
+            "24 hours before the arrival",
         ),
     ];
     for (rest, expected_status, expected_text) in cases {
@@ -181,9 +210,86 @@ async fn a_feed_that_does_not_load_is_reported() {
 #[test]
 fn a_feed_directory_without_a_zip_is_refused() {
     let directory = tempfile::tempdir().unwrap();
-    let empty = state().with_feeds_loading_from(directory.path());
+    let empty = state().with_feeds_loading_from(directory.path(), CHECK_EVERY);
     assert!(empty.err().unwrap().contains("no .zip feed"));
 
-    let missing = state().with_feeds_loading_from(&directory.path().join("gone"));
+    let missing = state().with_feeds_loading_from(&directory.path().join("gone"), CHECK_EVERY);
     assert!(missing.err().unwrap().contains("gone"));
+}
+
+#[tokio::test]
+async fn a_window_and_an_arrival_time_are_read_from_the_query() {
+    let directory = tempfile::tempdir().unwrap();
+    FeedText::standard().write_zip(directory.path(), "equator.zip");
+    let state = state_with_feeds(directory.path()).await;
+    let departures = async |to_m: f64, rest: &str| {
+        let (status, body) = get(&state, &plan_uri(0.0, to_m, rest)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let journeys = body["journeys"].as_array().unwrap().clone();
+        journeys
+            .iter()
+            .map(|journey| journey["departure"].as_str().unwrap()[11..16].to_string())
+            .collect::<Vec<_>>()
+    };
+
+    let window = departures(10_000.0, "&departure=2026-12-22T07:55&window_minutes=30").await;
+    assert_eq!(window, ["08:00", "08:10", "08:20"]);
+    let by_arrival = departures(15_000.0, "&arrival=2026-12-22T08:35").await;
+    assert_eq!(by_arrival, ["08:00"]);
+}
+
+async fn feeds_when(state: &AppState, is_expected: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        let (_, feeds) = get(state, "/transit/feeds").await;
+        if is_expected(&feeds) {
+            return feeds;
+        }
+        tokio::time::sleep(CHECK_EVERY).await;
+    }
+}
+
+#[tokio::test]
+async fn a_new_zip_replaces_the_feed_and_a_broken_one_does_not() {
+    let directory = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let served = FeedText::standard().write_zip(directory.path(), "equator.zip");
+    let state = state_with_feeds(directory.path()).await;
+    let uri = plan_uri(0.0, 10_000.0, "&departure=2026-12-22T07:55");
+    let first_departure = async || {
+        let (status, body) = get(&state, &uri).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body["journeys"][0]["departure"].clone()
+    };
+    assert_eq!(first_departure().await, "2026-12-22T08:00:00-05:00");
+
+    let mut next = FeedText::standard();
+    next.set(
+        "feed_info.txt",
+        "feed_publisher_name,feed_publisher_url,feed_lang,feed_version
+Equator Transit,https://example.com,en,v2",
+    );
+    next.add_trip("1", &[("A", "07:56:00"), ("C", "08:16:00")]);
+    std::fs::rename(next.write_zip(elsewhere.path(), "next.zip"), &served).unwrap();
+    let feeds = feeds_when(&state, |feeds| feeds["feeds"][0]["version"] == "v2").await;
+    assert_eq!(feeds["load_error"], Value::Null);
+    assert_eq!(first_departure().await, "2026-12-22T07:56:00-05:00");
+
+    let mut broken = FeedText::standard();
+    broken.remove("trips.txt");
+    std::fs::rename(broken.write_zip(elsewhere.path(), "broken.zip"), &served).unwrap();
+    let feeds = feeds_when(&state, |feeds| feeds["load_error"] != Value::Null).await;
+    assert_eq!(feeds["load_error"], "equator.zip: trips.txt is missing");
+    assert_eq!(feeds["feeds"][0]["version"], "v2");
+    assert_eq!(first_departure().await, "2026-12-22T07:56:00-05:00");
+
+    std::fs::remove_file(&served).unwrap();
+    feeds_when(&state, |feeds| {
+        feeds["load_error"].to_string().contains("no .zip feed")
+    })
+    .await;
+    assert_eq!(first_departure().await, "2026-12-22T07:56:00-05:00");
+
+    FeedText::standard().write_zip(directory.path(), "equator.zip");
+    let feeds = feeds_when(&state, |feeds| feeds["feeds"][0]["version"] == "v1").await;
+    assert_eq!(feeds["load_error"], Value::Null);
 }

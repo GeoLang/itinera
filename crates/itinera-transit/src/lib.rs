@@ -13,5 +13,5 @@ mod timetable;
 
 pub use error::{FeedError, TransitError};
 pub use journey::{Journey, Leg, NamedPlace, PassedStop, RideLeg, WalkLeg, local_time_with_offset};
-pub use network::{DEFAULT_MAX_WALK_S, TransitNetwork, TripRequest, parse_local_time};
+pub use network::{DEFAULT_MAX_WALK_S, TransitNetwork, TripRequest, TripTime, parse_local_time};
 pub use timetable::{Feed, Route};
