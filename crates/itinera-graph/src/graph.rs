@@ -198,7 +198,7 @@ impl Graph {
     #[must_use]
     pub fn nearest_node(&self, coord: Coord) -> Option<NodeId> {
         self.spatial_index()
-            .nearest_neighbor(&on_unit_sphere(coord))
+            .nearest_neighbor(on_unit_sphere(coord))
             .map(|p| NodeId(p.data))
     }
 
@@ -272,7 +272,7 @@ impl Graph {
         let mut closest: Option<ClosestOnEdge> = None;
         for (indexed, squared_distance_to_box) in self
             .edge_index()
-            .nearest_neighbor_iter_with_distance_2(&on_unit_sphere(coord))
+            .nearest_neighbor_iter_with_distance_2(on_unit_sphere(coord))
         {
             let distance_to_box_m = squared_distance_to_box.sqrt() * EARTH_RADIUS_M;
             if closest

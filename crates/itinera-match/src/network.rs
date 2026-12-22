@@ -37,7 +37,7 @@ impl RoadNetwork {
     pub fn candidates(&self, lon: f64, lat: f64, radius_m: f64) -> Vec<(usize, f64, [f64; 2])> {
         let mut nearby: Vec<usize> = self
             .index
-            .locate_in_envelope_intersecting(&search_envelope(lon, lat, radius_m))
+            .locate_in_envelope_intersecting(search_envelope(lon, lat, radius_m))
             .map(|indexed| indexed.data)
             .collect();
         nearby.sort_unstable();
