@@ -9,7 +9,7 @@ use itinera_graph::{
 
 use crate::error::OsmError;
 use crate::tags::{
-    FacingTraffic, WayDirection, highway_to_road_class, modes_allowed_on_way,
+    FacingTraffic, WayDirection, highway_to_road_class, is_street, modes_allowed_on_way,
     modes_bound_by_turn_restriction, signal_or_stop_sign, speed_limit_kmh, way_direction,
 };
 
@@ -57,7 +57,7 @@ const SERVICE_ROAD_CLASS: u8 = 8;
 fn intersections(ways: &[OsmWay]) -> HashSet<i64> {
     let mut streets_meeting: HashMap<i64, u32> = HashMap::new();
     for way in ways {
-        if highway_to_road_class(&way.highway) == SERVICE_ROAD_CLASS {
+        if highway_to_road_class(&way.highway) >= SERVICE_ROAD_CLASS {
             continue;
         }
         for pair in way.node_refs.windows(2) {
@@ -73,29 +73,54 @@ fn intersections(ways: &[OsmWay]) -> HashSet<i64> {
         .collect()
 }
 
-fn driving_conditions(
+fn start_and_end(segment: &RangeInclusive<usize>, travelled: WayDirection) -> (usize, usize) {
+    match travelled {
+        WayDirection::Backward => (*segment.end(), *segment.start()),
+        WayDirection::Forward | WayDirection::Both => (*segment.start(), *segment.end()),
+    }
+}
+
+fn stops_met(
     way: &OsmWay,
-    segment: RangeInclusive<usize>,
+    street_junctions: &HashSet<i64>,
     travelled: WayDirection,
     signals_and_stop_signs: &HashMap<i64, FacingTraffic>,
-    intersections: &HashSet<i64>,
-) -> DrivingConditions {
-    let (first, last) = (*segment.start(), *segment.end());
-    let (start, end) = match travelled {
-        WayDirection::Backward => (last, first),
-        WayDirection::Forward | WayDirection::Both => (first, last),
-    };
-    let stops = segment
-        .filter(|&index| index != start)
+) -> Vec<usize> {
+    let last = way.node_refs.len().saturating_sub(1);
+    let junctions: Vec<usize> = (0..=last)
         .filter(|&index| {
+            index == 0 || index == last || street_junctions.contains(&way.node_refs[index])
+        })
+        .collect();
+    let mut stops = Vec::new();
+    for ends in junctions.windows(2) {
+        let segment = ends[0]..=ends[1];
+        let (start, end) = start_and_end(&segment, travelled);
+        stops.extend(segment.filter(|&index| {
             let to_start = index.abs_diff(start);
             let to_end = index.abs_diff(end);
-            match signals_and_stop_signs.get(&way.node_refs[index]) {
-                None => false,
-                Some(FacingTraffic::Along(faced)) => *faced == travelled,
-                Some(FacingTraffic::Unknown) => to_end <= to_start,
-            }
-        })
+            index != start
+                && match signals_and_stop_signs.get(&way.node_refs[index]) {
+                    None => false,
+                    Some(FacingTraffic::Along(faced)) => *faced == travelled,
+                    Some(FacingTraffic::Unknown) => to_end <= to_start,
+                }
+        }));
+    }
+    stops
+}
+
+fn driving_conditions(
+    way: &OsmWay,
+    segment: &RangeInclusive<usize>,
+    travelled: WayDirection,
+    stops_met: &[usize],
+    intersections: &HashSet<i64>,
+) -> DrivingConditions {
+    let (start, end) = start_and_end(segment, travelled);
+    let stops = stops_met
+        .iter()
+        .filter(|&index| segment.contains(index) && *index != start)
         .count();
     DrivingConditions {
         speed_limit_kmh: speed_limit_kmh(&way.tags, travelled),
@@ -104,6 +129,66 @@ fn driving_conditions(
         ends_at_intersection: highway_to_road_class(&way.highway) >= FIRST_CLASS_WITH_INTERSECTIONS
             && intersections.contains(&way.node_refs[end]),
     }
+}
+
+fn junctions<'ways>(ways: impl IntoIterator<Item = &'ways OsmWay>) -> HashSet<i64> {
+    let mut node_usage: HashMap<i64, u32> = HashMap::new();
+    for way in ways {
+        for (i, &nref) in way.node_refs.iter().enumerate() {
+            let count = node_usage.entry(nref).or_insert(0);
+            // Endpoints always become graph nodes
+            if i == 0 || i == way.node_refs.len() - 1 {
+                *count += 2;
+            } else {
+                *count += 1;
+            }
+        }
+    }
+    node_usage
+        .into_iter()
+        .filter(|&(_, count)| count >= 2)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+fn without_paths_apart_from_streets(ways: Vec<OsmWay>) -> Vec<OsmWay> {
+    let is_open = |way: &OsmWay| {
+        modes_allowed_on_way(&way.tags, &way.highway) != TravelModes::matching(|_| false)
+    };
+    let mut paths_at_node: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (index, way) in ways.iter().enumerate() {
+        if !is_street(&way.highway) && is_open(way) {
+            for &node in &way.node_refs {
+                paths_at_node.entry(node).or_default().push(index);
+            }
+        }
+    }
+
+    let mut to_visit: Vec<usize> = ways
+        .iter()
+        .filter(|way| is_street(&way.highway))
+        .filter(|way| {
+            modes_allowed_on_way(&way.tags, &way.highway).contains(TravelMode::Pedestrian)
+        })
+        .flat_map(|street| &street.node_refs)
+        .filter_map(|node| paths_at_node.remove(node))
+        .flatten()
+        .collect();
+    let mut is_joined = vec![false; ways.len()];
+    while let Some(path) = to_visit.pop() {
+        if !std::mem::replace(&mut is_joined[path], true) {
+            let next = ways[path]
+                .node_refs
+                .iter()
+                .filter_map(|node| paths_at_node.remove(node));
+            to_visit.extend(next.flatten());
+        }
+    }
+    ways.into_iter()
+        .zip(is_joined)
+        .filter(|(way, is_joined)| *is_joined || is_street(&way.highway))
+        .map(|(way, _)| way)
+        .collect()
 }
 
 impl OsmImporter {
@@ -226,33 +311,17 @@ impl OsmImporter {
     }
 
     /// Build a routing graph from the parsed OSM data.
-    pub fn build_graph(self) -> Result<(Graph, ImportStats), OsmError> {
+    pub fn build_graph(mut self) -> Result<(Graph, ImportStats), OsmError> {
         let mut stats = ImportStats {
             nodes_parsed: self.osm_nodes.len(),
             ways_parsed: self.ways.len(),
             ..Default::default()
         };
 
-        // Determine which nodes are intersections (referenced by multiple ways or are endpoints)
-        let mut node_usage: HashMap<i64, u32> = HashMap::new();
-        for way in &self.ways {
-            for (i, &nref) in way.node_refs.iter().enumerate() {
-                let count = node_usage.entry(nref).or_insert(0);
-                // Endpoints always become graph nodes
-                if i == 0 || i == way.node_refs.len() - 1 {
-                    *count += 2;
-                } else {
-                    *count += 1;
-                }
-            }
-        }
+        self.ways = without_paths_apart_from_streets(self.ways);
 
-        // Nodes that appear in 2+ ways or are endpoints become graph nodes
-        let mut graph_node_osm_ids: Vec<i64> = node_usage
-            .iter()
-            .filter(|&(_, &count)| count >= 2)
-            .map(|(&id, _)| id)
-            .collect();
+        // Determine which nodes are intersections (referenced by multiple ways or are endpoints)
+        let mut graph_node_osm_ids: Vec<i64> = junctions(&self.ways).into_iter().collect();
         // HashMap order changes on each run, and a saved contraction hierarchy refers to node ids
         graph_node_osm_ids.sort_unstable();
 
@@ -275,6 +344,11 @@ impl OsmImporter {
         stats.nodes_in_graph = nodes.len();
 
         let intersections = intersections(&self.ways);
+        let street_junctions: HashSet<i64> =
+            junctions(self.ways.iter().filter(|way| is_street(&way.highway)))
+                .into_iter()
+                .filter(|node_ref| self.osm_nodes.contains_key(node_ref))
+                .collect();
 
         // Build edges from ways
         let mut edges = Vec::new();
@@ -287,7 +361,7 @@ impl OsmImporter {
 
             let direction = way_direction(&way.tags, &way.highway);
             let oneway = direction != WayDirection::Both;
-            let allowed_modes = modes_allowed_on_way(&way.tags);
+            let allowed_modes = modes_allowed_on_way(&way.tags, &way.highway);
             let modes_travelling = |travelled: WayDirection| {
                 let with_traffic = !oneway || direction == travelled;
                 TravelModes::matching(|mode| {
@@ -303,6 +377,17 @@ impl OsmImporter {
                 .map(|(_, v)| v.clone());
 
             let way_id = way.way_id;
+
+            let stops_met = |travelled| {
+                stops_met(
+                    way,
+                    &street_junctions,
+                    travelled,
+                    &self.signals_and_stop_signs,
+                )
+            };
+            let stops_met_along_way = stops_met(WayDirection::Forward);
+            let stops_met_against_way = stops_met(WayDirection::Backward);
 
             // Split way into segments between graph nodes
             let mut segment_start = 0;
@@ -328,12 +413,12 @@ impl OsmImporter {
                             .sum();
                         let bends = &known_points[1..known_points.len() - 1];
 
-                        let conditions = |travelled| {
+                        let conditions = |travelled, stops_met| {
                             driving_conditions(
                                 way,
-                                segment_start..=i,
+                                &(segment_start..=i),
                                 travelled,
-                                &self.signals_and_stop_signs,
+                                stops_met,
                                 &intersections,
                             )
                         };
@@ -345,7 +430,10 @@ impl OsmImporter {
                             duration_s: 0.0, // Computed from profile at query time
                             way_id,
                             road_class,
-                            driving_conditions: conditions(WayDirection::Forward),
+                            driving_conditions: conditions(
+                                WayDirection::Forward,
+                                &stops_met_along_way,
+                            ),
                             oneway,
                             runs_against_way: false,
                             open_to: open_along_way,
@@ -359,7 +447,10 @@ impl OsmImporter {
                             duration_s: 0.0,
                             way_id,
                             road_class,
-                            driving_conditions: conditions(WayDirection::Backward),
+                            driving_conditions: conditions(
+                                WayDirection::Backward,
+                                &stops_met_against_way,
+                            ),
                             oneway,
                             runs_against_way: true,
                             open_to: open_against_way,
@@ -496,6 +587,7 @@ fn extract_attr(line: &str, attr: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use itinera_graph::SpeedProfile;
 
     const SAMPLE_OSM: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <osm version="0.6">
@@ -874,6 +966,91 @@ mod tests {
         assert!(conditions(4, 5).is_ramp);
         assert_eq!(conditions(4, 5).signals_and_stop_signs, 1);
         assert_eq!(conditions(5, 4).signals_and_stop_signs, 0);
+    }
+
+    const CROSSED_STREET_NODES: &str = r#"<osm version="0.6">
+  <node id="1" lat="48.0000" lon="2.000"/>
+  <node id="2" lat="48.0000" lon="2.001"/>
+  <node id="3" lat="48.0000" lon="2.002">
+    <tag k="highway" v="traffic_signals"/>
+  </node>
+  <node id="4" lat="48.0000" lon="2.003"/>
+  <node id="5" lat="48.0009" lon="2.001"/>
+  <node id="6" lat="48.0009" lon="2.003"/>
+  <node id="7" lat="48.0090" lon="2.001"/>
+  <node id="8" lat="48.0090" lon="2.003"/>
+  <way id="100">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <nd ref="3"/>
+    <nd ref="4"/>
+    <tag k="highway" v="primary"/>
+  </way>"#;
+
+    const FOOTWAYS: &str = r#"
+  <way id="200">
+    <nd ref="2"/>
+    <nd ref="5"/>
+    <tag k="highway" v="footway"/>
+  </way>
+  <way id="201">
+    <nd ref="5"/>
+    <nd ref="6"/>
+    <nd ref="3"/>
+    <tag k="highway" v="steps"/>
+  </way>
+  <way id="202">
+    <nd ref="7"/>
+    <nd ref="8"/>
+    <tag k="highway" v="footway"/>
+  </way>
+  <way id="203">
+    <nd ref="7"/>
+    <nd ref="4"/>
+    <tag k="highway" v="path"/>
+    <tag k="access" v="private"/>
+  </way>"#;
+
+    #[test]
+    fn footways_split_a_street_without_changing_its_drive_time() {
+        let street = graph_from(&format!("{CROSSED_STREET_NODES}</osm>"));
+        let with_footways = graph_from(&format!("{CROSSED_STREET_NODES}{FOOTWAYS}</osm>"));
+
+        for profile in [SpeedProfile::car(), SpeedProfile::truck()] {
+            for runs_against_way in [false, true] {
+                let seconds_along_street = |graph: &Graph| -> f64 {
+                    graph
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.runs_against_way == runs_against_way)
+                        .map(|edge| graph.edge_weight(edge, &profile))
+                        .filter(|seconds| seconds.is_finite())
+                        .sum()
+                };
+                let (before, after) = (
+                    seconds_along_street(&street),
+                    seconds_along_street(&with_footways),
+                );
+                assert!((before - after).abs() < 1e-9, "{before} and {after}");
+            }
+        }
+        // nodes 2 and 3 split the street into three edges in each direction
+        assert_eq!(edges_open_to(&with_footways, TravelMode::Car).len(), 6);
+    }
+
+    #[test]
+    fn footways_that_no_street_leads_to_are_left_out() {
+        let graph = graph_from(&format!("{CROSSED_STREET_NODES}{FOOTWAYS}</osm>"));
+
+        let mut ways: Vec<(i64, u8)> = graph
+            .edges
+            .iter()
+            .map(|edge| (edge.way_id, edge.road_class))
+            .collect();
+        ways.sort_unstable();
+        ways.dedup();
+        // way 202 is joined to the street by a private path only
+        assert_eq!(ways, [(100, 3), (200, 10), (201, 11)]);
     }
 
     #[test]

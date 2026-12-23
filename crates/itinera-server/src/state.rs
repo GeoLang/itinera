@@ -147,6 +147,7 @@ fn road_network_from_graph(graph: &Graph, profile: &SpeedProfile) -> RoadNetwork
         .edges
         .iter()
         .filter(|edge| !edge.runs_against_way && edge.distance_m > 0.0)
+        .filter(|edge| profile.speed_on(edge) > 0.0)
     {
         let (Some(from), Some(to)) = (graph.node_coord(edge.from), graph.node_coord(edge.to))
         else {

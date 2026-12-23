@@ -83,6 +83,13 @@ pub struct Route {
     pub agency: String,
 }
 
+impl Route {
+    pub(crate) fn is_subway(&self) -> bool {
+        // gtfs extended route types have metros in 401 and 402, and in the 500s and 600s
+        matches!(self.route_type, 1 | 401 | 402 | 500..=699)
+    }
+}
+
 pub(crate) struct StopPattern {
     pub route: u32,
     pub shape: Option<u32>,

@@ -78,6 +78,9 @@ pub enum TransitError {
     #[error("window_minutes must be from 1 to {limit}, got {requested}")]
     WindowOutOfRange { requested: u32, limit: u32 },
 
+    #[error("max_seconds must be from 1 to {limit}, got {requested}")]
+    IsochroneTimeOutOfRange { requested: u32, limit: u32 },
+
     #[error("no service on {date}, the loaded feeds cover {first_date} to {last_date}")]
     OutsideServiceDates {
         date: Date,

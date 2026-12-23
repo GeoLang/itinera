@@ -4,7 +4,7 @@ use crate::{DirectedWay, NodeId, TravelModes};
 
 /// Names for `Edge::road_class`, index 0 being the class the OSM import gives a
 /// way it does not recognise.
-pub const ROAD_CLASS_NAMES: [&str; 9] = [
+pub const ROAD_CLASS_NAMES: [&str; 12] = [
     "unknown",
     "motorway",
     "trunk",
@@ -14,6 +14,9 @@ pub const ROAD_CLASS_NAMES: [&str; 9] = [
     "unclassified",
     "residential",
     "service",
+    "cycleway",
+    "footway",
+    "steps",
 ];
 
 /// Name of an `Edge::road_class`. Values outside the table read as unknown.
@@ -56,7 +59,7 @@ pub struct Edge {
     pub duration_s: f64,
     /// OSM way ID (for debugging / turn-by-turn).
     pub way_id: i64,
-    /// Road class (motorway=1 .. service=8).
+    /// Road class (motorway=1 .. steps=11).
     pub road_class: u8,
     pub driving_conditions: DrivingConditions,
     /// Whether this is a one-way edge.

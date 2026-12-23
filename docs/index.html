@@ -35,7 +35,7 @@
         </div>
         <div class="stats">
 <div class="stat"><div class="num">6</div><div class="label">Rust crates</div></div>
-<div class="stat"><div class="num">13</div><div class="label">HTTP endpoints</div></div>
+<div class="stat"><div class="num">14</div><div class="label">HTTP endpoints</div></div>
 <div class="stat"><div class="num">170 us</div><div class="label">CH query on a 576-node grid, <a href="https://github.com/GeoLang/itinera#performance">measured</a></div></div>
 <div class="stat"><div class="num">0</div><div class="label">C dependencies in the routing core</div></div>
 </div>
@@ -61,7 +61,7 @@
 <ul>
 <li>XML (.osm) parser</li>
 <li>PBF (.osm.pbf) via osmpbf crate</li>
-<li><code>highway</code> motorway to residential, plus service and living_street</li>
+<li><code>highway</code> motorway to residential, service, living_street, footways, cycleways and steps</li>
 <li>One-way detection</li>
 <li>No-turn and only-turn restrictions from OSM relations, enforced by every search</li>
 </ul>
@@ -80,7 +80,7 @@
 <ul>
 <li>Car, 85 % of the speed limit, plus a delay at signals and intersections</li>
 <li>Bicycle, no motorway access</li>
-<li>Pedestrian, 5 km/h, roads only since footways are not imported</li>
+<li>Pedestrian, 5 km/h, on streets, footways and steps</li>
 <li>Truck, like a car but never over 90 km/h, with no weight or height limits</li>
 <li>A new profile means a new speed table in Rust</li>
 </ul>
@@ -154,6 +154,7 @@
 <tr><td>GET</td><td><code>/nearest?lat=...&amp;lon=...</code></td><td>Nearest graph node</td></tr>
 <tr><td>GET</td><td><code>/isochrone?lat=...&amp;lon=...&amp;max_seconds=...</code></td><td>Reachability polygon</td></tr>
 <tr><td>GET</td><td><code>/transit/plan?from=lat,lon&amp;to=lat,lon&amp;departure=...</code></td><td>Trips by public transit leaving at a local time, or with <code>arrival</code> arriving by one</td></tr>
+<tr><td>GET</td><td><code>/transit/isochrone?lat=...&amp;lon=...&amp;departure=...&amp;max_seconds=...</code></td><td>Areas reached by public transit and on foot</td></tr>
 <tr><td>GET</td><td><code>/transit/feeds</code></td><td>Loaded GTFS feeds, their dates and skipped rows</td></tr>
 <tr><td>POST</td><td><code>/match</code></td><td>Snap a GPS trace to the road network</td></tr>
 <tr><td>POST</td><td><code>/delivery/optimize</code></td><td>Stop ordering over great-circle distances at a fixed 30 km/h, not road distances</td></tr>

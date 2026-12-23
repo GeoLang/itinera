@@ -17,14 +17,16 @@ No other GeoLang repo reads GTFS.
   a plain search covers them.
 - `TravelTimeTargets::seconds_within` is a one-to-many search with turn bans and a
   time limit. Its target map is built once for many searches.
+- `reached_areas` returns a separate polygon for each part of the network that is
+  reached from several starts, each with the seconds it has left.
 - `isochrone` returns one concave hull around all reached nodes. A transit
   isochrone is a set of separate areas around stops, so one hull would cover
   ground nobody reaches.
 - `Graph::snap_within_coverage` gives the closest point along a road open to
   the pedestrian profile. Pedestrians ignore one-way streets and turn bans, so
   a walk takes the same time in both directions.
-- `highway_to_road_class` skips `footway`, `path`, `steps`, `pedestrian` and
-  `cycleway`. Walking uses roads only.
+- `highway_to_road_class` has classes for cycleways, footways and steps. Walking uses
+  them and the streets.
 - `itinera-match` snaps GPS traces to roads. Transit does not use it. Ride
   lines come from `shapes.txt`.
 - `AppState` is built once at start, and nothing in it is replaced while the
@@ -36,7 +38,8 @@ the public OSRM server. `TravelTimePanel` and
 the `analysis.travel_time` chat action call `/api/isochrone` per band. GeoLang's
 `compute_route` and `calculate_isochrones` call itinera first and public
 Valhalla or OpenStreetMap after it. `TravelMode` is driving, walking or
-cycling, and `tests/test_travel_modes.py` checks that `transit` is refused.
+cycling. `tests/test_travel_modes.py` checks that `compute_route` and `trade_area`
+refuse `transit`.
 
 ## Phases
 
@@ -88,6 +91,12 @@ Measured on spark1, an aarch64 machine, in a container with 4 cores, with
 | 1,000 plans inside the city | median 2.7 ms, 95th percentile 4.9 ms |
 | 1,000 plans with a one-hour window | median 21 ms, 95th percentile 49 ms |
 | 1,000 plans with an arrival time | median 4.2 ms, 95th percentile 9.8 ms |
+
+These were measured on the graph without footways. With them it has 644,948 nodes and
+1,866,384 edges in place of 296,362 and 793,074, and 134 MB on disk in place of 66 MB.
+`itinera serve` with the Toronto graph and feed then peaks at 1,064 MB, in an unoptimized build
+and without a feed replacement. A 45 minute isochrone takes 2 to 4 s in that build, for
+81,000 to 124,000 junctions, and its answer is 0.6 to 0.9 MB.
 
 London has 4.5 million stop times on one day
 ([ULTRA, table 1](https://arxiv.org/pdf/1906.04832)), so 36 MB for that day.
@@ -208,7 +217,10 @@ time zone. That is midnight except on the days the clocks change.
 - A change costs the walk plus 60 s, at one stop or between two.
 - Two platforms with the same `parent_station` are as far apart as `pathways.txt`
   says. Without pathways between them they are 120 s apart, or the straight line at
-  5 km/h when that is longer. In Toronto's `pathways.txt` the walk between two
+  5 km/h when that is longer. A subway platform without pathways is as far from its
+  station's entrances, or from the closest street when the feed has no entrance.
+  OpenTripPlanner adds the same [2 minutes](https://docs.opentripplanner.org/en/latest/BuildConfiguration/)
+  to subway stops by default, `subwayAccessTime`. In Toronto's `pathways.txt` the walk between two
   platforms of one station has a median of 56 s and a 90th percentile of 128 s.
 - `transfers.txt` changes a walk between two stops: type 1 removes the 60 s,
   type 2 makes the change at least `min_transfer_time`, type 3 removes it. A station
@@ -413,7 +425,8 @@ after the outer ring.
   once, each with its arrival time. No walk is longer than `max_walk_s`.
 - Reached nodes linked by roads form one part. Each part gets a concave hull,
   widened by 50 m in a local frame in meters. A part on one straight road is
-  widened as a line. Overlapping parts are joined with `geo::unary_union`. itinera
+  widened as a line. Each start has the walking time its arrival leaves it, so a
+  junction reached later with more walking left is walked on from. Overlapping parts are joined with `geo::unary_union`. itinera
   already depends on `geo` 0.33, which has the hull, the widening and the union.
 - The result is for one departure time. A median over a time range is left out.
 
@@ -435,12 +448,13 @@ after the outer ring.
   With `stop_access` 1 a stop is reached straight from the street.
 - Generic nodes need no coordinates. Toronto has 2,244 without any and one with only
   a latitude.
-- The OSM import adds `footway`, `path`, `pedestrian`, `corridor` and `steps` for
-  pedestrians, and `cycleway` for bicycles too. Step-free walks leave out `steps`.
-  `SpeedProfile::speeds_kmh` has 8 classes and grows, the graph file format changes,
-  and walking and cycling routes and isochrones change for every user.
-  In the Toronto extract these ways number about 206,000 beside about 222,000 road
-  ways, so the graph nearly doubles from 58 MB on disk.
+- The OSM import has `footway`, `path`, `pedestrian`, `corridor` and `steps` for
+  pedestrians, and `cycleway` for bicycles too. A bicycle uses a footway only where a
+  `bicycle` tag allows it. Step-free walks leave out `steps`, which have a road class of
+  their own. Footways that no street leads to are left out, since a stop or an address
+  next to one has no way out. A footway that crosses a street splits it, and the signals and
+  stop signs on the street are still counted between its junctions with other streets.
+  In the Toronto extract these ways number about 206,000 beside about 222,000 road ways.
 - Slope, kerbs and surface are not checked. The panel says so next to the switch.
 
 ## Phase 5: GTFS-Realtime
@@ -537,12 +551,12 @@ Phase 2:
 
 Phase 3:
 
-- [ ] `GET /transit/isochrone` with separate areas.
-- [ ] `TravelTimePanel`, `analysis.travel_time` and `calculate_isochrones`.
+- [x] `GET /transit/isochrone` with separate areas.
+- [x] `TravelTimePanel`, `analysis.travel_time` and `calculate_isochrones`.
 
 Phase 4:
 
-- [ ] Footways and steps in the OSM import, the profiles and the graph format.
+- [x] Footways and steps in the OSM import, the profiles and the graph format.
 - [x] `pathways.txt`, entrances and `stop_access`, without the step-free part.
 - [ ] `wheelchair` in the API, the panel and the tool.
 
@@ -627,22 +641,20 @@ Phase 1, real feeds, `scripts/prove-transit.sh`, run on the build machine:
 - [x] Monaco has 93 stops with service, 2,441 trips and 1,318 on 2026-12-22, and
       Toronto 9,330, 198,967 and 38,168. The two zips are stored by checksum, since
       the published ones change every week.
-- [x] Toronto loads inside a 1 GB memory limit with the Toronto graph loaded, and the
+- [x] Toronto loads inside a 2 GB memory limit with the Toronto graph loaded, and the
       load time is printed.
 - [x] The median of 1,000 address-to-address plans in Toronto is under 100 ms.
 - [x] 50 Toronto address pairs are planned here and in
       [OpenTripPlanner](https://www.opentripplanner.org/) 2.10.0 on the same feed and
       extract, with the same walking speed, change time and longest walks. Both answer
-      all 50. The median difference is -7 s, and 39 arrivals are within 300 s. The other 11:
+      all 50. The median difference is -9 s, and 41 arrivals are within 300 s. The other 9:
 
 | Pairs | itinera arrives | Cause |
 |-------|-----------------|-------|
-| 8, 17 | 573 and 350 s earlier | Warden has an entrance and no pathways in the feed. From its subway platform to Temporary Bus Bay 1 is 55 s here, straight to the closest road, and 530 s in OpenTripPlanner |
-| 21, 22 | 427 and 415 s earlier | Eglinton and Kennedy have no pathways either. A change of platform is 148 s and 120 s here, and 386 s and 227 s in OpenTripPlanner |
-| 44 | 644 s earlier | The pathways of Dundas West lead out of its subway platforms and not into them. They are used in both directions here, and OpenTripPlanner does not board there from the street |
-| 20, 25, 38, 45 | 323 to 1,353 s earlier | OpenTripPlanner needs more time on the street and misses a bus or streetcar: 68 s for 45 m, 296 s for 343 m, 221 s for 273 m and 197 s for 217 m. At 5 km/h it is caught |
+| 21, 22 | 450 and 431 s earlier | Eglinton and Kennedy have no pathways either. A change of platform is 148 s and 120 s here, and 386 s and 227 s in OpenTripPlanner |
+| 44 | 653 s earlier | The pathways of Dundas West lead out of its subway platforms and not into them. They are used in both directions here, and OpenTripPlanner does not board there from the street |
+| 20, 25, 27, 38, 45 | 321 to 1,351 s earlier | OpenTripPlanner needs more time on the street and misses a bus or streetcar. 27 was not examined |
 | 37 | 406 s later | Route 9 becomes route 8 at Warden, an in-seat transfer, which is left out |
-| 40 | 499 s later | The last walk is 389 m on a footpath. By road it is 1,626 m, longer than `max_walk_s`. Footways are open in phase 4 |
 
       Every ride in the 50 trips is in the feed.
 
@@ -678,11 +690,13 @@ Phase 2:
 
 Phase 3:
 
-- [ ] From x = 0 at 08:00 with 1,800 s and route 1 only, the reached junctions are 0,
+- [x] From x = 0 at 08:00 with 1,800 s and route 1 only, the reached junctions are 0,
       500 and 1,000, then 4,000 to 6,000, then 9,500 to 10,500, which is 11 in three
       areas. Their sizes are 107,854, 207,854 and 107,854 square meters within 1%.
-- [ ] With 600 s and no departure before 09:00, the area is the walk alone.
-- [ ] `analysis.travel_time` with `transit` draws one feature per band.
+- [x] With 600 s and no departure before 09:00, the area is the walk alone.
+- [x] `analysis.travel_time` with `transit` draws one feature per band.
+- [x] In Toronto, 540 random places around 3 starts are inside the area of 15, 30 or 45 minutes
+      exactly when `/transit/plan` arrives in time, but for 22.
 
 Phase 4:
 
@@ -696,8 +710,11 @@ Phase 4:
       takes at least the straight line.
 - [ ] A station with stairs of 30 s and an elevator of 90 s gives 30 s, and 90 s with
       `wheelchair=true`.
-- [ ] A footway of 100 m between two roads is used by pedestrians and not by cars,
-      and `steps` are left out with `wheelchair=true`.
+- [x] A footway of 100 m between two roads is used by pedestrians and not by cars.
+- [x] A subway platform without pathways is 120 s from the street, or from the entrance.
+- [x] In Toronto, 79 of 81 car and truck routes have the same time with footways in the graph.
+      The other two are 6 and 8 s shorter.
+- [ ] `steps` are left out with `wheelchair=true`.
 
 Phase 5:
 

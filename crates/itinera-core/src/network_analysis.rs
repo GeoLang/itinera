@@ -164,11 +164,21 @@ pub fn betweenness_centrality(
     let n = graph.num_nodes();
     let mut centrality: HashMap<NodeId, f64> = HashMap::new();
 
-    let sources: Vec<usize> = if sample_size == 0 || sample_size >= n {
-        (0..n).collect()
+    let open_nodes: Vec<usize> = (0..n)
+        .filter(|&node| {
+            graph
+                .outgoing_edges(NodeId(node as u32))
+                .iter()
+                .any(|edge| graph.edge_weight(edge, profile) < f64::INFINITY)
+        })
+        .collect();
+    let sources: Vec<usize> = if sample_size == 0 || sample_size >= open_nodes.len() {
+        open_nodes.clone()
     } else {
         // Evenly spaced sample for reproducibility
-        (0..sample_size).map(|i| i * n / sample_size).collect()
+        (0..sample_size)
+            .map(|i| open_nodes[i * open_nodes.len() / sample_size])
+            .collect()
     };
 
     for &src_idx in &sources {
@@ -211,8 +221,8 @@ pub fn betweenness_centrality(
     }
 
     // Normalize
-    let norm = if sources.len() < n {
-        (n as f64) / (sources.len() as f64)
+    let norm = if sources.len() < open_nodes.len() {
+        (open_nodes.len() as f64) / (sources.len() as f64)
     } else {
         1.0
     };
@@ -610,6 +620,44 @@ mod tests {
         // In a diamond graph, nodes 1 and 2 should have some centrality
         // as shortest paths from 0→3 go through them
         assert!(!centrality.is_empty());
+    }
+
+    #[test]
+    fn betweenness_samples_only_nodes_with_a_road_open_to_the_profile() {
+        const TERTIARY: u8 = 5;
+        const FOOTWAY: u8 = 10;
+        let nodes = (0..8)
+            .map(|id| Node {
+                id: NodeId(id),
+                coord: Coord::new(0.0, f64::from(id) * 0.01),
+                osm_id: i64::from(id),
+            })
+            .collect();
+        let edges = [(0, 1), (1, 2), (2, 3), (4, 5), (5, 6), (6, 7)]
+            .into_iter()
+            .flat_map(|(from, to)| [(from, to), (to, from)])
+            .map(|(from, to)| Edge {
+                from: NodeId(from),
+                to: NodeId(to),
+                distance_m: 1000.0,
+                duration_s: 0.0,
+                way_id: 1,
+                road_class: if from < 4 { TERTIARY } else { FOOTWAY },
+                driving_conditions: DrivingConditions::default(),
+                oneway: false,
+                runs_against_way: from > to,
+                open_to: TravelModes::ALL,
+                name: None,
+                geometry: Vec::new(),
+            })
+            .collect();
+        let graph = Graph::build(nodes, edges);
+
+        let scores =
+            |sample_size| betweenness_centrality(&graph, &SpeedProfile::car(), sample_size);
+
+        assert_eq!(scores(4), scores(0));
+        assert!(scores(4)[&NodeId(1)] > 0.0);
     }
 
     #[test]

@@ -69,13 +69,17 @@ fn diamond() -> Graph {
 }
 
 async fn post_match(body: Value) -> (StatusCode, Value) {
+    post_match_on(diamond(), body).await
+}
+
+async fn post_match_on(graph: Graph, body: Value) -> (StatusCode, Value) {
     let request = Request::builder()
         .method("POST")
         .uri("/match")
         .header("content-type", "application/json")
         .body(Body::from(body.to_string()))
         .unwrap();
-    let app = router(AppState::new(diamond(), SpeedProfile::car()));
+    let app = router(AppState::new(graph, SpeedProfile::car()));
     let response = app.oneshot(request).await.unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
@@ -116,6 +120,36 @@ async fn trace_along_one_side_matches_that_road() {
     // cars average 85 % of a 40 km/h limit
     assert!((roads[0]["speed_kmh"].as_f64().unwrap() - 34.0).abs() < 1e-9);
     assert!(body["total_distance_m"].as_f64().unwrap() > 0.0);
+}
+
+#[tokio::test]
+async fn a_car_trace_beside_a_footway_matches_the_road() {
+    const FOOTWAY_CLASS: u8 = 10;
+    let Graph {
+        mut nodes,
+        mut edges,
+        ..
+    } = diamond();
+    nodes.extend([node(4, 48.00, 2.0001), node(5, 48.01, 2.0001)]);
+    edges.extend(
+        bidi(4, 5, 1000.0, 5, "Riverside Path")
+            .into_iter()
+            .map(|edge| Edge {
+                road_class: FOOTWAY_CLASS,
+                ..edge
+            }),
+    );
+
+    let (status, body) = post_match_on(
+        Graph::build(nodes, edges),
+        json!({ "trace": [trace_point(48.0020, 2.0001), trace_point(48.0050, 2.0001)] }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    for point in body["matched_points"].as_array().unwrap() {
+        assert_eq!(point["road_name"], WEST_SIDE);
+    }
 }
 
 #[tokio::test]

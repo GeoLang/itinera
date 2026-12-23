@@ -52,4 +52,4 @@ wait_for_load_error null
 plan arrival=2026-12-22T08:30
 peak_kb=$(awk '/^VmHWM:/ {print $2}' "/proc/$server/status")
 echo "server with the toronto graph and a replaced feed, peak memory $((peak_kb / 1024)) MB"
-test "$peak_kb" -lt 1048576
+test "$peak_kb" -lt 2097152

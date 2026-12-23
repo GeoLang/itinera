@@ -22,7 +22,7 @@ use itinera_match::{GpsPoint, MapMatchRequest, MapMatchResult, MatchProfile, mat
 
 use crate::metrics;
 use crate::state::AppState;
-use crate::transit::{transit_feeds, transit_plan};
+use crate::transit::{transit_feeds, transit_isochrone, transit_plan};
 
 /// Build the HTTP router.
 pub fn router(state: AppState) -> Router {
@@ -41,6 +41,7 @@ pub fn router(state: AppState) -> Router {
         .route("/network/betweenness", post(network_betweenness))
         .route("/transit/feeds", get(transit_feeds))
         .route("/transit/plan", get(transit_plan))
+        .route("/transit/isochrone", get(transit_isochrone))
         .route("/health", get(health_handler))
         .route("/healthz", get(liveness_handler))
         .route("/readyz", get(readiness_handler))

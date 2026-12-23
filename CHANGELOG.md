@@ -7,6 +7,14 @@ All notable changes to this project will be documented in this file.
 - 2026-12-22: each route step has a `location`, the `[lat, lon]` where it starts, in `GET /route`
   and in the walks of `GET /transit/plan`. Steps that go straight on or turn slightly along one
   road are one step.
+- 2026-12-22: `GET /transit/isochrone` returns the areas reached by public transit and on foot from a
+  point at a departure time, as separate polygons.
+- 2026-12-22: footways, paths, pedestrian streets, corridors, steps and cycleways are imported.
+  Pedestrian and bicycle routes, isochrones and the walks of transit trips use them. Car and truck
+  times stay the same. Graph and hierarchy files have a new format, so import and preprocess again.
+- 2026-12-22: `/network/betweenness` samples only junctions with a road open to the profile.
+- 2026-12-22: a subway platform without `pathways.txt` is at least 120 s from its station's entrances,
+  or from the closest street when the feed has no entrance. It was reached straight from the street.
 - 2026-12-22: car and truck times follow `maxspeed`, and add a delay at signals, stop signs and
   intersections. Before, each road class had one near free-flow speed, and a 10 minute drive in
   Toronto covered 10 times the area Valhalla gives. The README has the error against OSRM and

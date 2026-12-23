@@ -22,7 +22,7 @@ struct ClosestOnEdge {
 }
 
 const GRAPH_FILE: SavedFile = SavedFile {
-    magic: "itinera-graph-v6",
+    magic: "itinera-graph-v7",
     rebuild_command: "itinera import",
 };
 

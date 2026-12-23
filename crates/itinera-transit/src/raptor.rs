@@ -20,6 +20,11 @@ pub(crate) struct FastestRides {
     pub rides: Vec<Ride>,
 }
 
+pub(crate) struct StopArrival {
+    pub stop: u32,
+    pub arrival_s: i32,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Search<'network> {
     pub patterns: &'network [StopPattern],
@@ -121,6 +126,29 @@ impl Search<'_> {
                 };
                 self.add_departure(&departure, &mut searched)
             })
+            .collect()
+    }
+
+    pub fn earliest_arrivals(
+        &self,
+        access: &[StopWalk],
+        departure_s: i32,
+        latest_arrival_s: i32,
+    ) -> Vec<StopArrival> {
+        let ends = Ends {
+            access,
+            egress: &[],
+            direct_walk_s: None,
+            departure_s,
+            latest_arrival_s,
+        };
+        let mut searched = SearchedDepartures::none(self.day.stop_count(), ends.egress);
+        self.add_departure(&ends, &mut searched);
+        let last_round = &searched.rounds[searched.rounds.len() - 1];
+        (0..)
+            .zip(&last_round.earliest_arrival_s)
+            .filter(|&(_, &arrival_s)| arrival_s != NEVER)
+            .map(|(stop, &arrival_s)| StopArrival { stop, arrival_s })
             .collect()
     }
 

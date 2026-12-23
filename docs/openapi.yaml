@@ -255,6 +255,89 @@ paths:
         '503':
           $ref: '#/components/responses/TransitUnavailable'
 
+  /transit/isochrone:
+    get:
+      summary: Areas reached by public transit and on foot
+      description: >-
+        For one departure time. Each area reaches 50 m past the junctions and stops that can
+        be reached. Needs the server started with `--gtfs`.
+      parameters:
+        - name: lat
+          in: query
+          required: true
+          schema:
+            type: number
+            format: double
+        - name: lon
+          in: query
+          required: true
+          schema:
+            type: number
+            format: double
+        - name: departure
+          in: query
+          required: true
+          schema:
+            type: string
+          description: >-
+            Leave at this local time in the time zone of the feeds, without an offset. For a time that
+            occurs twice when clocks go back, the first is used.
+          example: "2026-12-22T08:30"
+        - name: max_seconds
+          in: query
+          required: true
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 7200
+          description: Travel time budget in seconds, with the waiting
+        - name: max_walk_s
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 1800
+            default: 900
+          description: Longest walk from the start and from each stop, in seconds
+      responses:
+        '200':
+          description: Reached areas
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [reachable_stops, reachable_nodes, areas]
+                properties:
+                  reachable_stops:
+                    type: integer
+                    description: Stops reached by vehicle
+                  reachable_nodes:
+                    type: integer
+                    description: Junctions reached on foot from the start or from a stop
+                  areas:
+                    type: array
+                    description: >-
+                      Polygons that do not overlap, each a list of closed rings with the holes after
+                      the outer ring. Empty when the start is too far from a street to reach it.
+                    items:
+                      type: array
+                      items:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/LatLonPair'
+        '400':
+          description: >-
+            Bad time, `max_seconds` or `max_walk_s`, a point outside the network, a date
+            outside the service dates of the feeds, or no feed directory given at start
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '503':
+          $ref: '#/components/responses/TransitUnavailable'
+
   /transit/feeds:
     get:
       summary: List the loaded GTFS feeds
@@ -749,7 +832,7 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
 
     TransitUnavailable:
-      description: The transit feeds are still loading, or for /transit/plan none has loaded
+      description: The transit feeds are still loading, or for /transit/plan and /transit/isochrone none has loaded
       content:
         application/json:
           schema:

@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 
 use itinera_graph::Coord;
 
@@ -64,23 +64,43 @@ pub(crate) fn read_station_walks(
             .or_default()
             .push(index);
     }
+    let subway_stops: HashSet<u32> = timetable
+        .patterns
+        .iter()
+        .filter(|pattern| timetable.routes[pattern.route as usize].is_subway())
+        .flat_map(|pattern| &pattern.stops)
+        .map(|pattern_stop| pattern_stop.stop)
+        .collect();
     for platform in &places.platforms {
         let Some(stop) = platform.stop else {
             continue;
         };
+        let is_subway = subway_stops.contains(&stop);
         let street_access = &mut timetable.stops[stop as usize].street_access;
         match platform.stop_access {
             Some(StopAccess::FromTheStreet) => *street_access = StreetAccess::AtTheStop,
-            Some(StopAccess::ThroughEntrances) if *street_access == StreetAccess::NotInTheFeed => {
+            Some(StopAccess::ThroughEntrances) | None
+                if *street_access == StreetAccess::NotInTheFeed
+                    && (is_subway || platform.stop_access.is_some()) =>
+            {
                 let station = platform.station;
                 let entrances = station.and_then(|station| entrances_of_station.get(&station));
-                for &index in entrances.into_iter().flatten() {
-                    let entrance_coord = places.entrances[index].coord;
-                    let walk_s = station_walk_without_pathways_s(entrance_coord, platform.coord);
-                    behind_entrance[index].push(StopBehindDoor {
+                let behind_door_at = |door: Coord| {
+                    let walk_s = station_walk_without_pathways_s(door, platform.coord);
+                    StopBehindDoor {
                         stop,
                         from_street_s: walk_s,
                         to_street_s: walk_s,
+                    }
+                };
+                for &index in entrances.into_iter().flatten() {
+                    behind_entrance[index].push(behind_door_at(places.entrances[index].coord));
+                    *street_access = StreetAccess::ThroughEntrances;
+                }
+                if entrances.is_none() && is_subway {
+                    timetable.entrances.push(Entrance {
+                        coord: platform.coord,
+                        stops: vec![behind_door_at(platform.coord)],
                     });
                     *street_access = StreetAccess::ThroughEntrances;
                 }

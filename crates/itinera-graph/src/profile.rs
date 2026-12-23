@@ -48,7 +48,7 @@ impl TravelModes {
 pub struct SpeedProfile {
     pub mode: TravelMode,
     /// Speeds indexed by road_class (1-based, index 0 unused).
-    pub speeds_kmh: [f64; 9],
+    pub speeds_kmh: [f64; 12],
     pub motor: Option<MotorTiming>,
 }
 
@@ -78,6 +78,9 @@ impl SpeedProfile {
                 30.0,  // unclassified
                 25.0,  // residential
                 15.0,  // service
+                0.0,   // cycleway (not allowed)
+                0.0,   // footway (not allowed)
+                0.0,   // steps (not allowed)
             ],
             motor: Some(MotorTiming {
                 share_of_speed_limit: 0.85,
@@ -104,6 +107,9 @@ impl SpeedProfile {
                 16.0, // unclassified
                 15.0, // residential
                 15.0, // service
+                15.0, // cycleway
+                12.0, // footway (with a bicycle tag)
+                0.0,  // steps (not allowed)
             ],
             motor: None,
         }
@@ -124,6 +130,9 @@ impl SpeedProfile {
                 5.0, // unclassified
                 5.0, // residential
                 5.0, // service
+                5.0, // cycleway
+                5.0, // footway
+                5.0, // steps
             ],
             motor: None,
         }

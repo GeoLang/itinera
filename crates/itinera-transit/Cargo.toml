@@ -16,6 +16,7 @@ jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-b
 zip = { version = "9.10", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
+geo = { workspace = true }
 tempfile = "3"
 
 [[bench]]

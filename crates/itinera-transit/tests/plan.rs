@@ -1,10 +1,12 @@
 mod fixture;
 
 use fixture::{FeedText, at, straight_road};
+use geo::{Area, Contains, LineString, Point, Polygon};
 use itinera_graph::Coord;
 use itinera_transit::{
-    DEFAULT_MAX_WALK_S, FeedError, Journey, Leg, RideLeg, TransitError, TransitNetwork,
-    TripRequest, TripTime, local_time_with_offset, parse_local_time,
+    DEFAULT_MAX_WALK_S, FeedError, Journey, Leg, RideLeg, TransitError, TransitIsochrone,
+    TransitIsochroneRequest, TransitNetwork, TripRequest, TripTime, local_time_with_offset,
+    parse_local_time,
 };
 
 fn feed_without_trips() -> FeedText {
@@ -1060,6 +1062,37 @@ fn stop_access_decides_between_the_street_and_the_entrance() {
 }
 
 #[test]
+fn a_subway_platform_without_pathways_is_two_minutes_from_the_street() {
+    let arrival = |mut feed: FeedText, route_type: u16| {
+        feed.set(
+            "routes.txt",
+            &format!(
+                "route_id,agency_id,route_short_name,route_long_name,route_type
+1,1,1,West,{route_type}\n2,1,2,East,0"
+            ),
+        );
+        let network = load(&[&feed]).unwrap();
+        let journeys = plan(&network, 0.0, 5_000.0, "2026-12-22T07:55");
+        journeys[0].arrival.strftime("%H:%M:%S").to_string()
+    };
+    let without_a_station = || {
+        let mut feed = feed_without_trips();
+        feed.add_trip("1", &[("A", "08:00:00"), ("B", "08:10:00")]);
+        feed
+    };
+    let with_an_entrance = |stop_access: &str| feed_with_a_station(stop_access, 5_100.0, "");
+
+    for subway in [1, 401, 402, 500, 600] {
+        assert_eq!(arrival(without_a_station(), subway), "08:12:00", "{subway}");
+    }
+    assert_eq!(arrival(without_a_station(), 0), "08:10:00");
+    // 72 s for 100 m of road from the entrance
+    assert_eq!(arrival(with_an_entrance(""), 1), "08:13:12");
+    assert_eq!(arrival(with_an_entrance("1"), 1), "08:10:00");
+    assert_eq!(arrival(with_an_entrance(""), 0), "08:10:00");
+}
+
+#[test]
 fn a_broken_pathway_is_named_with_its_line_and_value() {
     for (row, value) in [
         ("1,B,nowhere,1,1,,60", "unknown to_stop_id 'nowhere'"),
@@ -1074,4 +1107,147 @@ fn a_broken_pathway_is_named_with_its_line_and_value() {
             format!("feed-0.zip: pathways.txt line 2, {value}")
         );
     }
+}
+
+fn feed_with_route_1_only() -> FeedText {
+    let mut feed = feed_without_trips();
+    feed.add_trip(
+        "1",
+        &[("A", "08:00:00"), ("B", "08:10:00"), ("C", "08:20:00")],
+    );
+    feed
+}
+
+fn isochrone(
+    feed: &FeedText,
+    from_m: f64,
+    departure: &str,
+    max_seconds: u32,
+    max_walk_s: u32,
+) -> TransitIsochrone {
+    let network = load(&[feed]).unwrap();
+    let request = TransitIsochroneRequest {
+        from: at(from_m, 0.0),
+        departure: parse_local_time(departure).unwrap(),
+        max_seconds,
+        max_walk_s,
+    };
+    network.isochrone(&straight_road(), &request).unwrap()
+}
+
+fn polygons(isochrone: &TransitIsochrone) -> Vec<Polygon> {
+    let mut polygons: Vec<Polygon> = isochrone
+        .on_foot
+        .polygons
+        .iter()
+        .map(|rings| {
+            assert_eq!(rings.len(), 1, "no holes around a straight road");
+            let ring: LineString = rings[0]
+                .iter()
+                .map(|coord| (coord.lon, coord.lat))
+                .collect();
+            Polygon::new(ring, Vec::new())
+        })
+        .collect();
+    polygons.sort_by(|left, right| left.exterior().0[0].x.total_cmp(&right.exterior().0[0].x));
+    polygons
+}
+
+fn covers(polygon: &Polygon, east_m: f64) -> bool {
+    polygon.contains(&Point::new(at(east_m, 0.0).lon, 0.0))
+}
+
+fn assert_strip(polygon: &Polygon, from_m: f64, to_m: f64) {
+    assert!(covers(polygon, from_m - 45.0) && covers(polygon, to_m + 45.0));
+    assert!(!covers(polygon, from_m - 55.0) && !covers(polygon, to_m + 55.0));
+    let square_metres = polygon.unsigned_area() / at(1.0, 0.0).lon.powi(2);
+    let expected = (to_m - from_m) * 100.0 + std::f64::consts::PI * 50.0 * 50.0;
+    assert!(
+        (square_metres / expected - 1.0).abs() < 0.01,
+        "{square_metres} is not {expected}"
+    );
+}
+
+#[test]
+fn each_stop_reached_has_a_separate_area_around_it() {
+    let reached = isochrone(
+        &feed_with_route_1_only(),
+        0.0,
+        "2026-12-22T08:00",
+        1_800,
+        DEFAULT_MAX_WALK_S,
+    );
+
+    assert_eq!(reached.stops_reached_by_vehicle, 2);
+    assert_eq!(reached.on_foot.node_count, 11);
+    let [around_a, around_b, around_c] = polygons(&reached).try_into().unwrap();
+    assert_strip(&around_a, 0.0, 1_000.0);
+    assert_strip(&around_b, 4_000.0, 6_000.0);
+    assert_strip(&around_c, 9_500.0, 10_500.0);
+}
+
+#[test]
+fn without_a_departure_in_time_the_area_is_the_walk() {
+    let feed = feed_with_route_1_only();
+
+    let reached = isochrone(&feed, 0.0, "2026-12-22T09:00", 600, DEFAULT_MAX_WALK_S);
+
+    assert_eq!(reached.stops_reached_by_vehicle, 0);
+    assert_eq!(reached.on_foot.node_count, 2);
+    let [walk] = polygons(&reached).try_into().unwrap();
+    assert_strip(&walk, 0.0, 500.0);
+}
+
+#[test]
+fn a_place_reached_later_with_more_walking_left_is_walked_on_from() {
+    let mut feed = feed_without_trips();
+    feed.set_stops(&[("A", 0.0), ("B", 5_000.0), ("C", 6_000.0)]);
+    feed.add_trip("1", &[("A", "08:00:00"), ("B", "08:05:00")]);
+    feed.add_trip("2", &[("A", "08:00:00"), ("C", "08:18:00")]);
+
+    let reached = isochrone(&feed, 0.0, "2026-12-22T08:00", 1_810, 725);
+
+    // 720 s are 1,000 m, so 6,000 is reached from B at 08:17 with 5 s of walking left
+    assert_eq!(reached.stops_reached_by_vehicle, 2);
+    let [_, around_b_and_c] = polygons(&reached).try_into().unwrap();
+    assert_strip(&around_b_and_c, 4_000.0, 7_000.0);
+}
+
+#[test]
+fn a_stop_between_junctions_too_far_to_walk_to_has_a_circle_around_it() {
+    let mut feed = feed_with_route_1_only();
+    feed.set_stops(&[("A", 0.0), ("B", 5_250.0), ("C", 10_000.0)]);
+
+    let reached = isochrone(&feed, 0.0, "2026-12-22T08:00", 600, 100);
+
+    assert_eq!(reached.stops_reached_by_vehicle, 1);
+    assert_eq!(reached.on_foot.node_count, 1);
+    let [around_a, around_b] = polygons(&reached).try_into().unwrap();
+    assert_strip(&around_a, 0.0, 0.0);
+    assert_strip(&around_b, 5_250.0, 5_250.0);
+}
+
+#[test]
+fn the_way_from_a_platform_to_its_entrance_uses_up_walking_time() {
+    let mut feed = feed_with_route_1_only();
+    feed.set(
+        "stops.txt",
+        &format!(
+            "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station
+A,A,0,0,,\nB,B,0,{0:.12},0,S\nC,C,0,{1:.12},,\nS,Station,0,{0:.12},1,\nX,Entrance,0,{0:.12},2,S",
+            at(5_000.0, 0.0).lon,
+            at(10_000.0, 0.0).lon
+        ),
+    );
+    feed.set(
+        "pathways.txt",
+        "pathway_id,from_stop_id,to_stop_id,pathway_mode,is_bidirectional,traversal_time
+1,B,X,1,1,300",
+    );
+
+    let reached = isochrone(&feed, 0.0, "2026-12-22T08:00", 1_199, DEFAULT_MAX_WALK_S);
+
+    // 599 s left at B are 299 s at the entrance, under the 360 s to the next junction
+    let [_, around_b] = polygons(&reached).try_into().unwrap();
+    assert_strip(&around_b, 5_000.0, 5_000.0);
 }

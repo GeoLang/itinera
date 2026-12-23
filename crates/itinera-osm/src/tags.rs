@@ -1,6 +1,6 @@
 use itinera_graph::{TravelMode, TravelModes};
 
-/// Map OSM highway tag to road class (1-8).
+/// Map OSM highway tag to road class (1-11).
 /// Returns 0 for non-routable highways.
 #[must_use]
 pub fn highway_to_road_class(highway: &str) -> u8 {
@@ -13,6 +13,9 @@ pub fn highway_to_road_class(highway: &str) -> u8 {
         "unclassified" | "road" => 6,
         "residential" => 7,
         "living_street" | "service" => 8,
+        "cycleway" => 9,
+        "footway" | "path" | "pedestrian" | "corridor" => 10,
+        "steps" => 11,
         _ => 0,
     }
 }
@@ -49,8 +52,26 @@ pub fn way_direction(tags: &[(String, String)], highway: &str) -> WayDirection {
 }
 
 #[must_use]
-pub fn modes_allowed_on_way(tags: &[(String, String)]) -> TravelModes {
+pub fn is_street(highway: &str) -> bool {
+    const LAST_STREET_CLASS: u8 = 8;
+    (1..=LAST_STREET_CLASS).contains(&highway_to_road_class(highway))
+}
+
+#[must_use]
+pub fn modes_allowed_on_way(tags: &[(String, String)], highway: &str) -> TravelModes {
     TravelModes::matching(|mode| {
+        let is_open_without_a_tag = match mode {
+            TravelMode::Pedestrian => true,
+            TravelMode::Bicycle => is_street(highway) || highway == "cycleway",
+            TravelMode::Car | TravelMode::Truck => is_street(highway),
+        };
+        if !is_open_without_a_tag {
+            return mode == TravelMode::Bicycle
+                && matches!(
+                    tag_value(tags, "bicycle"),
+                    Some("yes" | "designated" | "permissive")
+                );
+        }
         // osm lets the tag of one vehicle override the tag of the wider class it is in
         let keys: &[&str] = match mode {
             TravelMode::Car => &["motorcar", "motor_vehicle", "vehicle", "access"],
@@ -155,7 +176,7 @@ mod tests {
         assert_eq!(highway_to_road_class("motorway"), 1);
         assert_eq!(highway_to_road_class("primary"), 3);
         assert_eq!(highway_to_road_class("residential"), 7);
-        assert_eq!(highway_to_road_class("footway"), 0);
+        assert_eq!(highway_to_road_class("track"), 0);
     }
 
     #[test]
@@ -216,12 +237,16 @@ mod tests {
         }
     }
 
-    fn allowed_modes(tags: &[(&str, &str)]) -> Vec<TravelMode> {
+    fn allowed_modes_on(highway: &str, tags: &[(&str, &str)]) -> Vec<TravelMode> {
         let tags: Vec<(String, String)> = tags
             .iter()
             .map(|(key, value)| (key.to_string(), value.to_string()))
             .collect();
-        modes_in(modes_allowed_on_way(&tags))
+        modes_in(modes_allowed_on_way(&tags, highway))
+    }
+
+    fn allowed_modes(tags: &[(&str, &str)]) -> Vec<TravelMode> {
+        allowed_modes_on("residential", tags)
     }
 
     fn modes_in(modes: TravelModes) -> Vec<TravelMode> {
@@ -259,6 +284,26 @@ mod tests {
             allowed_modes(&[("access", "destination")]),
             [Car, Bicycle, Pedestrian, Truck]
         );
+    }
+
+    #[test]
+    fn footways_are_for_walking_and_for_bicycles_where_a_tag_allows_them() {
+        use TravelMode::{Bicycle, Pedestrian};
+
+        for highway in ["footway", "path", "pedestrian", "corridor", "steps"] {
+            assert_eq!(allowed_modes_on(highway, &[]), [Pedestrian], "{highway}");
+        }
+        assert_eq!(
+            allowed_modes_on("path", &[("bicycle", "designated")]),
+            [Bicycle, Pedestrian]
+        );
+        assert_eq!(
+            allowed_modes_on("footway", &[("access", "yes"), ("bicycle", "dismount")]),
+            [Pedestrian]
+        );
+        assert!(allowed_modes_on("footway", &[("access", "private")]).is_empty());
+        assert_eq!(allowed_modes_on("cycleway", &[]), [Bicycle, Pedestrian]);
+        assert_eq!(allowed_modes_on("cycleway", &[("foot", "no")]), [Bicycle]);
     }
 
     #[test]

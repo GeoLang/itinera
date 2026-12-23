@@ -821,6 +821,44 @@ fn walkers_go_both_ways_along_a_one_way_street_and_cars_do_not() {
 }
 
 #[test]
+fn a_footway_between_two_roads_is_a_short_cut_for_walkers_only() {
+    // 100 m of footway between two roads that meet 1,000 m to the west
+    let graph = imported(
+        r#"<osm version="0.6">
+  <node id="1" lat="0.0000" lon="0.000"/>
+  <node id="2" lat="0.0000" lon="0.009"/>
+  <node id="3" lat="0.0009" lon="0.009"/>
+  <way id="100">
+    <nd ref="1"/>
+    <nd ref="2"/>
+    <tag k="highway" v="residential"/>
+  </way>
+  <way id="101">
+    <nd ref="1"/>
+    <nd ref="3"/>
+    <tag k="highway" v="residential"/>
+  </way>
+  <way id="102">
+    <nd ref="2"/>
+    <nd ref="3"/>
+    <tag k="highway" v="footway"/>
+  </way>
+</osm>"#,
+    );
+    let (from, to) = (snapped(&graph, 0.0, 0.009), snapped(&graph, 0.0009, 0.009));
+    let metres = |profile: &SpeedProfile| {
+        astar(&graph, from.clone(), to.clone(), profile)
+            .unwrap()
+            .distance_m
+    };
+
+    assert!((metres(&SpeedProfile::pedestrian()) - 100.0).abs() < 1.0);
+    for profile in [SpeedProfile::car(), SpeedProfile::bicycle()] {
+        assert!((metres(&profile) - 2_000.0).abs() < 20.0);
+    }
+}
+
+#[test]
 fn a_route_drives_straight_on_past_a_no_u_turn_along_the_same_way() {
     let graph = imported(
         r#"<osm version="0.6">

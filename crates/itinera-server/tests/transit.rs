@@ -188,6 +188,11 @@ async fn without_a_feed_there_are_no_feeds_and_no_plans() {
     let (status, body) = get(&state(), &uri).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(body["error"].as_str().unwrap().contains("no transit feed"));
+
+    let uri = "/transit/isochrone?lat=0&lon=0&departure=2026-12-22T08:00&max_seconds=600";
+    let (status, body) = get(&state(), uri).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body["error"].as_str().unwrap().contains("no transit feed"));
 }
 
 #[tokio::test]
@@ -236,6 +241,54 @@ async fn a_window_and_an_arrival_time_are_read_from_the_query() {
     assert_eq!(window, ["08:00", "08:10", "08:20"]);
     let by_arrival = departures(15_000.0, "&arrival=2026-12-22T08:35").await;
     assert_eq!(by_arrival, ["08:00"]);
+}
+
+#[tokio::test]
+async fn an_isochrone_is_a_list_of_polygons_with_closed_lat_lon_rings() {
+    let directory = tempfile::tempdir().unwrap();
+    FeedText::standard().write_zip(directory.path(), "equator.zip");
+    let state = state_with_feeds(directory.path()).await;
+    let uri = |rest: &str| format!("/transit/isochrone?lat=0&lon=0{rest}");
+
+    let (status, body) = get(
+        &state,
+        &uri("&departure=2026-12-22T08:00&max_seconds=1201&max_walk_s=400"),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // the bus reaches B at 08:10 and C at 08:20, and 400 s of walking are 556 m
+    assert_eq!(body["reachable_stops"], 2);
+    assert_eq!(body["reachable_nodes"], 6);
+    let areas = body["areas"].as_array().unwrap();
+    assert_eq!(areas.len(), 3);
+    for area in areas {
+        assert_eq!(area.as_array().unwrap().len(), 1);
+        let ring = area[0].as_array().unwrap();
+        assert_eq!(ring.first(), ring.last());
+        // 50 m around a road on the equator
+        assert!(
+            ring.iter()
+                .all(|point| point[0].as_f64().unwrap().abs() < 0.000_46)
+        );
+    }
+
+    for (rest, expected_text) in [
+        (
+            "&departure=2026-12-22T08:00&max_seconds=7201",
+            "from 1 to 7200",
+        ),
+        (
+            "&departure=2026-12-22T08:00&max_seconds=600&max_walk_s=1801",
+            "1800",
+        ),
+        ("&departure=2027-02-01T08:00&max_seconds=600", "2027-01-02"),
+        ("&departure=08:00&max_seconds=600", "invalid time"),
+    ] {
+        let (status, body) = get(&state, &uri(rest)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.to_string().contains(expected_text), "{body}");
+    }
 }
 
 async fn feeds_when(state: &AppState, is_expected: impl Fn(&Value) -> bool) -> Value {

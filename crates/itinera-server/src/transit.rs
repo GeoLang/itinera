@@ -1,17 +1,18 @@
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Json;
 use itinera_graph::Coord;
 use itinera_transit::{
-    DEFAULT_MAX_WALK_S, Feed, Journey, Leg, NamedPlace, RideLeg, TransitError, TransitNetwork,
-    TripRequest, TripTime, WalkLeg, local_time_with_offset, parse_local_time,
+    DEFAULT_MAX_WALK_S, Feed, Journey, Leg, NamedPlace, RideLeg, TransitError,
+    TransitIsochroneRequest, TransitNetwork, TripRequest, TripTime, WalkLeg,
+    local_time_with_offset, parse_local_time,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::handlers::{ErrorResponse, StepResponse, bad_request, parse_coord, run_with_permit};
-use crate::state::{AppState, TransitFeeds};
+use crate::state::AppState;
 
 type Failure = (StatusCode, Json<ErrorResponse>);
 
@@ -41,6 +42,22 @@ impl PlanQuery {
             (Some(_), _, Some(_)) => Err("give departure or arrival, not both".to_string()),
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct TransitIsochroneQuery {
+    lat: f64,
+    lon: f64,
+    departure: String,
+    max_seconds: u32,
+    max_walk_s: Option<u32>,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct TransitIsochroneResponse {
+    reachable_stops: usize,
+    reachable_nodes: usize,
+    areas: Vec<Vec<Vec<[f64; 2]>>>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -177,11 +194,7 @@ pub(crate) async fn transit_plan(
     Query(params): Query<PlanQuery>,
 ) -> Result<Json<PlanResponse>, Failure> {
     ::metrics::counter!("itinera_transit_plan_requests").increment(1);
-    let transit = state
-        .transit
-        .as_deref()
-        .ok_or_else(|| bad_request("no transit feed is loaded".to_string()))?;
-    let network = loaded_network(transit)?;
+    let network = loaded_network(&state)?;
     let request = TripRequest {
         from: parse_coord(&params.from).map_err(bad_request)?,
         to: parse_coord(&params.to).map_err(bad_request)?,
@@ -191,24 +204,58 @@ pub(crate) async fn transit_plan(
 
     let graph = state.graph.clone();
     let journeys = run_with_permit(&state.routing_permits, move || {
-        network.plan(&graph, &request).map_err(|error| {
-            let status = match error {
-                TransitError::NoJourney
-                | TransitError::NoJourneyInWindow { .. }
-                | TransitError::NoJourneyBeforeArrival => StatusCode::NOT_FOUND,
-                TransitError::OutsideRoadNetwork(_)
-                | TransitError::WalkTooLong { .. }
-                | TransitError::WindowOutOfRange { .. }
-                | TransitError::OutsideServiceDates { .. } => StatusCode::BAD_REQUEST,
-            };
-            failure(status, error.to_string())
-        })
+        network.plan(&graph, &request).map_err(refusal)
     })
     .await?;
 
     Ok(Json(PlanResponse {
         journeys: journeys.iter().map(JourneyResponse::from).collect(),
     }))
+}
+
+pub(crate) async fn transit_isochrone(
+    State(state): State<AppState>,
+    Query(params): Query<TransitIsochroneQuery>,
+) -> Result<Json<TransitIsochroneResponse>, Failure> {
+    ::metrics::counter!("itinera_transit_isochrone_requests").increment(1);
+    let network = loaded_network(&state)?;
+    let request = TransitIsochroneRequest {
+        from: Coord::new(params.lat, params.lon),
+        departure: parse_local_time(&params.departure).map_err(bad_request)?,
+        max_seconds: params.max_seconds,
+        max_walk_s: params.max_walk_s.unwrap_or(DEFAULT_MAX_WALK_S),
+    };
+
+    let graph = state.graph.clone();
+    let isochrone = run_with_permit(&state.routing_permits, move || {
+        network.isochrone(&graph, &request).map_err(refusal)
+    })
+    .await?;
+
+    Ok(Json(TransitIsochroneResponse {
+        reachable_stops: isochrone.stops_reached_by_vehicle,
+        reachable_nodes: isochrone.on_foot.node_count,
+        areas: isochrone
+            .on_foot
+            .polygons
+            .iter()
+            .map(|rings| rings.iter().map(|ring| positions(ring)).collect())
+            .collect(),
+    }))
+}
+
+fn refusal(error: TransitError) -> Failure {
+    let status = match error {
+        TransitError::NoJourney
+        | TransitError::NoJourneyInWindow { .. }
+        | TransitError::NoJourneyBeforeArrival => StatusCode::NOT_FOUND,
+        TransitError::OutsideRoadNetwork(_)
+        | TransitError::WalkTooLong { .. }
+        | TransitError::WindowOutOfRange { .. }
+        | TransitError::IsochroneTimeOutOfRange { .. }
+        | TransitError::OutsideServiceDates { .. } => StatusCode::BAD_REQUEST,
+    };
+    failure(status, error.to_string())
 }
 
 fn failure(status: StatusCode, error: String) -> Failure {
@@ -222,8 +269,13 @@ fn still_loading() -> Failure {
     )
 }
 
-fn loaded_network(transit: &RwLock<TransitFeeds>) -> Result<Arc<TransitNetwork>, Failure> {
-    let transit = transit.read().expect("no code panics with this lock");
+fn loaded_network(state: &AppState) -> Result<Arc<TransitNetwork>, Failure> {
+    let transit = state
+        .transit
+        .as_deref()
+        .ok_or_else(|| bad_request("no transit feed is loaded".to_string()))?
+        .read()
+        .expect("no code panics with this lock");
     if let Some(network) = &transit.network {
         return Ok(network.clone());
     }
@@ -359,6 +411,7 @@ mod tests {
         for uri in [
             "/transit/feeds",
             "/transit/plan?from=0,0&to=0,1&departure=2026-12-22T08:00",
+            "/transit/isochrone?lat=0&lon=0&departure=2026-12-22T08:00&max_seconds=600",
         ] {
             let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
             let response = crate::router(state.clone()).oneshot(request).await.unwrap();

@@ -10,7 +10,7 @@ use crate::route::{Route, route_from_edges};
 use crate::search_end::{SearchEnd, cheapest_partial_edge, search_goals, search_starts};
 
 const CH_FILE: SavedFile = SavedFile {
-    magic: "itinera-ch-v6",
+    magic: "itinera-ch-v7",
     rebuild_command: "itinera preprocess",
 };
 

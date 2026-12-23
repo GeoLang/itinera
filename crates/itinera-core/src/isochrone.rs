@@ -48,32 +48,23 @@ impl Ord for IsoState {
     }
 }
 
-/// Compute an isochrone: all nodes reachable from `source` within `max_seconds`.
-///
-/// Returns reachable nodes with their travel times, plus a concave hull around them and `source`.
-/// See [`DEFAULT_CONCAVITY`] for the `concavity` argument.
-pub fn isochrone(
+pub(crate) fn nodes_within(
     graph: &Graph,
-    source: impl Into<RoadPoint>,
+    starts: impl IntoIterator<Item = (NodeId, f64)>,
     max_seconds: f64,
     profile: &SpeedProfile,
-    concavity: f64,
-) -> IsochroneResult {
+) -> Vec<(NodeId, f64)> {
     let n = graph.num_nodes();
     let mut dist = vec![f64::INFINITY; n];
     let mut visited = vec![false; n];
     let mut reachable = Vec::new();
 
-    let source = source.into();
     let mut heap = BinaryHeap::new();
-    for start in search_starts(graph, &source, profile) {
-        let node_idx = start.node.0 as usize;
-        if start.cost <= max_seconds && start.cost < dist[node_idx] {
-            dist[node_idx] = start.cost;
-            heap.push(IsoState {
-                cost: start.cost,
-                node: start.node,
-            });
+    for (node, cost) in starts {
+        let node_idx = node.0 as usize;
+        if cost <= max_seconds && cost < dist[node_idx] {
+            dist[node_idx] = cost;
+            heap.push(IsoState { cost, node });
         }
     }
 
@@ -110,6 +101,25 @@ pub fn isochrone(
             }
         }
     }
+    reachable
+}
+
+/// Compute an isochrone: all nodes reachable from `source` within `max_seconds`.
+///
+/// Returns reachable nodes with their travel times, plus a concave hull around them and `source`.
+/// See [`DEFAULT_CONCAVITY`] for the `concavity` argument.
+pub fn isochrone(
+    graph: &Graph,
+    source: impl Into<RoadPoint>,
+    max_seconds: f64,
+    profile: &SpeedProfile,
+    concavity: f64,
+) -> IsochroneResult {
+    let source = source.into();
+    let starts = search_starts(graph, &source, profile)
+        .into_iter()
+        .map(|start| (start.node, start.cost));
+    let reachable = nodes_within(graph, starts, max_seconds, profile);
 
     let mut coords: Vec<Coord> = reachable
         .iter()

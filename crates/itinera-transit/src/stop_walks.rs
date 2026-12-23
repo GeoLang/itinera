@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroUsize;
 
-use itinera_core::{Route, TravelTimeTargets, astar};
+use itinera_core::{Route, TimedStart, TravelTimeTargets, astar};
 use itinera_graph::{Coord, Graph, RoadPoint, SpeedProfile};
 
 use crate::error::FeedError;
@@ -37,6 +37,13 @@ impl Place {
 
     fn seconds_to_road(&self) -> f64 {
         walking_s(self.metres_to_road)
+    }
+
+    pub fn walk_start(&self, seconds_left: f64) -> TimedStart {
+        TimedStart {
+            road_point: self.road_point.clone(),
+            seconds_left: seconds_left - self.seconds_to_road().round(),
+        }
     }
 
     pub fn path_to(&self, graph: &Graph, end: &Self) -> Route {
@@ -323,6 +330,23 @@ impl StopWalks {
             }
         }
         walks.into_values().collect()
+    }
+
+    pub fn walk_starts_at_doors(
+        &self,
+        seconds_left_at_stop: &HashMap<u32, u32>,
+    ) -> impl Iterator<Item = TimedStart> {
+        self.doors.iter().filter_map(|door| {
+            let seconds_left = door
+                .stops
+                .iter()
+                .filter_map(|behind| {
+                    let left_s = *seconds_left_at_stop.get(&behind.stop)?;
+                    left_s.checked_sub(behind.to_street_s)
+                })
+                .max()?;
+            Some(door.place.walk_start(f64::from(seconds_left)))
+        })
     }
 
     pub fn door(&self, door: u32) -> &Place {

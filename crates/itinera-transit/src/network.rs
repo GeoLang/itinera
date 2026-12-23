@@ -1,9 +1,10 @@
 use std::cmp::Reverse;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use itinera_graph::{Coord, Graph};
+use itinera_core::{ReachedAreas, reached_areas};
+use itinera_graph::{Coord, Graph, SpeedProfile};
 use jiff::ToSpan;
 use jiff::civil::{Date, DateTime};
 
@@ -18,6 +19,7 @@ use crate::timetable::{Feed, StopPattern, Timetable};
 pub const DEFAULT_MAX_WALK_S: u32 = 900;
 const LONGEST_MAX_WALK_S: u32 = 1800;
 const LONGEST_WINDOW_MINUTES: u32 = 120;
+const LONGEST_ISOCHRONE_S: u32 = 7200;
 const DAYS_IN_CACHE: usize = 4;
 
 #[derive(Debug, Clone)]
@@ -26,6 +28,18 @@ pub struct TripRequest {
     pub to: Coord,
     pub time: TripTime,
     pub max_walk_s: u32,
+}
+
+pub struct TransitIsochroneRequest {
+    pub from: Coord,
+    pub departure: DateTime,
+    pub max_seconds: u32,
+    pub max_walk_s: u32,
+}
+
+pub struct TransitIsochrone {
+    pub stops_reached_by_vehicle: usize,
+    pub on_foot: ReachedAreas,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -100,13 +114,62 @@ impl TransitNetwork {
             .expect("read_feeds looks the time zone up by name")
     }
 
-    pub fn plan(&self, graph: &Graph, request: &TripRequest) -> Result<Vec<Journey>, TransitError> {
-        if request.max_walk_s > LONGEST_MAX_WALK_S {
-            return Err(TransitError::WalkTooLong {
-                requested: request.max_walk_s,
-                limit: LONGEST_MAX_WALK_S,
+    pub fn isochrone(
+        &self,
+        graph: &Graph,
+        request: &TransitIsochroneRequest,
+    ) -> Result<TransitIsochrone, TransitError> {
+        check_max_walk(request.max_walk_s)?;
+        if !(1..=LONGEST_ISOCHRONE_S).contains(&request.max_seconds) {
+            return Err(TransitError::IsochroneTimeOutOfRange {
+                requested: request.max_seconds,
+                limit: LONGEST_ISOCHRONE_S,
             });
         }
+        let origin =
+            Place::snap(graph, "origin", request.from).map_err(TransitError::OutsideRoadNetwork)?;
+        let date = request.departure.date();
+        self.check_service_dates(date)?;
+
+        let cached_day = self.day(date);
+        let day = cached_day
+            .timetable
+            .get_or_init(|| DayTimetable::build(&self.timetable, date));
+        let departure_s = seconds_between(
+            day.start,
+            timestamp(&self.timetable.time_zone, request.departure),
+        );
+        let latest_s = departure_s + request.max_seconds.cast_signed();
+        let search = Search {
+            patterns: &self.timetable.patterns,
+            day,
+            changes: &self.walks.changes,
+        };
+        let access = self
+            .walks
+            .walks_to_stops(graph, &origin, request.max_walk_s);
+        let walk_left_s: HashMap<u32, u32> = search
+            .earliest_arrivals(&access, departure_s, latest_s)
+            .into_iter()
+            .map(|reached| {
+                let left_s = (latest_s - reached.arrival_s).cast_unsigned();
+                (reached.stop, left_s.min(request.max_walk_s))
+            })
+            .collect();
+
+        let from_the_origin =
+            origin.walk_start(f64::from(request.max_seconds.min(request.max_walk_s)));
+        let starts: Vec<_> = std::iter::once(from_the_origin)
+            .chain(self.walks.walk_starts_at_doors(&walk_left_s))
+            .collect();
+        Ok(TransitIsochrone {
+            stops_reached_by_vehicle: walk_left_s.len(),
+            on_foot: reached_areas(graph, &starts, &SpeedProfile::pedestrian()),
+        })
+    }
+
+    pub fn plan(&self, graph: &Graph, request: &TripRequest) -> Result<Vec<Journey>, TransitError> {
+        check_max_walk(request.max_walk_s)?;
         if let TripTime::DepartWithin { minutes, .. } = request.time
             && !(1..=LONGEST_WINDOW_MINUTES).contains(&minutes)
         {
@@ -247,6 +310,16 @@ impl TransitNetwork {
         days.truncate(DAYS_IN_CACHE);
         day
     }
+}
+
+fn check_max_walk(max_walk_s: u32) -> Result<(), TransitError> {
+    if max_walk_s > LONGEST_MAX_WALK_S {
+        return Err(TransitError::WalkTooLong {
+            requested: max_walk_s,
+            limit: LONGEST_MAX_WALK_S,
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn rides_arriving_by(
