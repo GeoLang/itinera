@@ -1,6 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -12,8 +13,8 @@ use crate::error::FeedError;
 use crate::feed_table::{Column, FeedArchive, Row};
 use crate::station::read_station_walks;
 use crate::timetable::{
-    Calendar, Feed, LeftOutForWheelchair, PatternStop, Route, Service, Shape, Stop, StopPattern,
-    StopTime, StreetAccess, Timetable, Transfer, TransferRule, Trip, WheelchairAccess,
+    Calendar, Feed, FeedIds, LeftOutForWheelchair, PatternStop, Route, Service, Shape, Stop,
+    StopPattern, StopTime, StreetAccess, Timetable, Transfer, TransferRule, Trip, WheelchairAccess,
 };
 
 struct Agency {
@@ -37,10 +38,12 @@ pub(crate) fn read_feeds(paths: &[PathBuf]) -> Result<Timetable, FeedError> {
     let (first_archive, first_agencies) = opened.first().expect("callers pass at least one feed");
     let mut timetable = Timetable {
         feeds: Vec::new(),
+        ids: Vec::new(),
         time_zone: first_agencies.time_zone.clone(),
         stops: Vec::new(),
         routes: Vec::new(),
         patterns: Vec::new(),
+        stop_sequences: Vec::new(),
         trips: Vec::new(),
         stop_times: Vec::new(),
         shapes: Vec::new(),
@@ -173,7 +176,7 @@ fn read_feed(
     let trips = read_trips(archive, &routes, &services.ids, &shapes)?;
     let frequencies = read_frequencies(archive, &trips.ids)?;
     let first_stop = timetable.stops.len();
-    let skipped = read_stop_times(archive, &trips, &frequencies, &mut places, timetable)?;
+    let read = read_stop_times(archive, &trips, &frequencies, &mut places, timetable)?;
     let skipped_route_or_trip_transfers = read_transfers(archive, &places, timetable)?;
     let accessible_stops_without_step_free_way = read_station_walks(archive, &places, timetable)?;
     let info = read_feed_info(archive)?;
@@ -202,13 +205,41 @@ fn read_feed(
         stops: timetable.stops.len() - first_stop,
         routes: routes.index_of.len(),
         trips: trips.rows.len(),
-        skipped_trips_under_two_stops: skipped.trips_under_two_stops,
-        skipped_pickup_window_rows: skipped.pickup_window_rows,
+        skipped_trips_under_two_stops: read.trips_under_two_stops,
+        skipped_pickup_window_rows: read.pickup_window_rows,
         skipped_route_or_trip_transfers,
         stops_outside_road_network: 0,
         left_out_for_wheelchair,
     });
+    timetable.ids.push(FeedIds {
+        stops: stops_by_id(&places),
+        routes: routes.index_of,
+        trips: trips
+            .ids
+            .index_of
+            .into_iter()
+            .map(|(id, row)| (id, read.trips_of_row[row as usize].clone()))
+            .collect(),
+    });
     Ok(())
+}
+
+fn stops_by_id(places: &Places) -> HashMap<String, Vec<u32>> {
+    let mut platforms_of_station: HashMap<u32, Vec<u32>> = HashMap::new();
+    for platform in &places.platforms {
+        if let (Some(station), Some(stop)) = (platform.station, platform.stop) {
+            platforms_of_station.entry(station).or_default().push(stop);
+        }
+    }
+    let platforms = places.platform_ids.index_of.iter().map(|(id, &platform)| {
+        let stop = places.platforms[platform as usize].stop;
+        (id.clone(), stop.into_iter().collect())
+    });
+    let stations = places.station_ids.index_of.iter().map(|(id, station)| {
+        let stops = platforms_of_station.remove(station);
+        (id.clone(), stops.unwrap_or_default())
+    });
+    platforms.chain(stations).collect()
 }
 
 pub(crate) struct Platform {
@@ -673,7 +704,8 @@ struct StopTimeRow {
 
 const NO_TIME: u32 = u32::MAX;
 
-struct SkippedStopTimes {
+struct ReadStopTimes {
+    trips_of_row: Vec<Range<u32>>,
     trips_under_two_stops: usize,
     pickup_window_rows: usize,
 }
@@ -684,7 +716,7 @@ fn read_stop_times(
     frequencies: &HashMap<u32, Vec<Frequency>>,
     places: &mut Places,
     timetable: &mut Timetable,
-) -> Result<SkippedStopTimes, FeedError> {
+) -> Result<ReadStopTimes, FeedError> {
     let feed = archive.feed.clone();
     let feed_index = timetable.feeds.len();
     let table = archive.table("stop_times.txt")?;
@@ -752,6 +784,8 @@ fn read_stop_times(
     rows.sort_unstable_by_key(|row| (row.trip, row.sequence));
 
     let mut patterns: HashMap<PatternKey, u32> = HashMap::new();
+    let mut stop_sequences: HashMap<Vec<u32>, u32> = HashMap::new();
+    let mut trips_of_row = vec![0..0; trips.rows.len()];
     let mut trips_with_a_ride = 0;
     timetable.stop_times.reserve_exact(rows.len());
     timetable.trips.reserve_exact(trips.rows.len());
@@ -773,13 +807,18 @@ fn read_stop_times(
         let pattern = *patterns
             .entry(PatternKey::new(trip, trip_rows))
             .or_insert_with(|| {
-                timetable.patterns.push(StopPattern {
+                timetable.patterns.push(Arc::new(StopPattern {
                     route: trip.route,
                     shape: trip.shape,
                     stops: trip_rows.iter().map(pattern_stop).collect(),
-                });
+                }));
                 index_u32(timetable.patterns.len() - 1)
             });
+        let sequences: Vec<u32> = trip_rows.iter().map(|row| row.sequence).collect();
+        let stop_sequences = *stop_sequences.entry(sequences).or_insert_with_key(|key| {
+            timetable.stop_sequences.push(key.clone());
+            index_u32(timetable.stop_sequences.len() - 1)
+        });
         let first_stop_time = index_u32(timetable.stop_times.len());
         timetable
             .stop_times
@@ -789,34 +828,39 @@ fn read_stop_times(
             }));
 
         let last_arrival_s = trip_rows[trip_rows.len() - 1].arrival_s.cast_signed();
+        let first_trip = index_u32(timetable.trips.len());
         let mut add_trip = |shift_s: i32, headway_s: Option<u32>| {
             timetable.latest_time_s = timetable.latest_time_s.max(last_arrival_s + shift_s);
             timetable.trips.push(Trip {
                 pattern,
                 service: trip.service,
                 headsign: trip.headsign.clone(),
+                stop_sequences,
                 first_stop_time,
                 shift_s,
                 headway_s,
                 wheelchair_access: trip.wheelchair_access,
             });
         };
-        let Some(frequencies) = frequencies.get(&trip_index) else {
-            add_trip(0, None);
-            continue;
-        };
-        for frequency in frequencies {
-            for start_s in
-                (frequency.start_s..frequency.end_s).step_by(frequency.headway_s as usize)
-            {
-                add_trip(
-                    start_s.cast_signed() - trip_rows[0].departure_s.cast_signed(),
-                    frequency.is_approximate.then_some(frequency.headway_s),
-                );
+        match frequencies.get(&trip_index) {
+            None => add_trip(0, None),
+            Some(frequencies) => {
+                for frequency in frequencies {
+                    for start_s in
+                        (frequency.start_s..frequency.end_s).step_by(frequency.headway_s as usize)
+                    {
+                        add_trip(
+                            start_s.cast_signed() - trip_rows[0].departure_s.cast_signed(),
+                            frequency.is_approximate.then_some(frequency.headway_s),
+                        );
+                    }
+                }
             }
         }
+        trips_of_row[trip_index as usize] = first_trip..index_u32(timetable.trips.len());
     }
-    Ok(SkippedStopTimes {
+    Ok(ReadStopTimes {
+        trips_of_row,
         trips_under_two_stops: trips.rows.len() - trips_with_a_ride,
         pickup_window_rows,
     })
@@ -851,6 +895,7 @@ fn pattern_stop(row: &StopTimeRow) -> PatternStop {
         pickup_type: row.pickup_type,
         drop_off_type: row.drop_off_type,
         shape_distance: (!row.shape_distance.is_nan()).then_some(row.shape_distance),
+        is_skipped: false,
     }
 }
 
@@ -966,20 +1011,18 @@ fn read_transfers(
             return Ok(());
         }
         let rule = match row.optional_text(transfer_type) {
-            None | Some("0") => None,
-            Some("1") => Some(TransferRule::VehicleWaits),
-            Some("2") => Some(TransferRule::MinimumTime(row.number(min_transfer_time)?)),
-            Some("3") => Some(TransferRule::NotPossible),
+            None | Some("0") => TransferRule::Recommended,
+            Some("1") => TransferRule::VehicleWaits,
+            Some("2") => TransferRule::MinimumTime(row.number(min_transfer_time)?),
+            Some("3") => TransferRule::NotPossible,
             Some(_) => return Err(row.invalid(transfer_type)),
         };
         let (from_stops, from_stations) = stops_of(row, from_stop_id)?;
         let (to_stops, to_stations) = stops_of(row, to_stop_id)?;
-        if let Some(rule) = rule {
-            for &from in &from_stops {
-                for &to in &to_stops {
-                    let transfer = Transfer { from, to, rule };
-                    transfers_by_station_count.push((from_stations + to_stations, transfer));
-                }
+        for &from in &from_stops {
+            for &to in &to_stops {
+                let transfer = Transfer { from, to, rule };
+                transfers_by_station_count.push((from_stations + to_stations, transfer));
             }
         }
         Ok(())

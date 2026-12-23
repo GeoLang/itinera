@@ -7,7 +7,8 @@ info:
     imported from OpenStreetMap. /route, /isochrone, /network/od-matrix and
     /network/closest-facility answer 400 for a point outside the loaded network,
     which is the bounds declared in the OSM file, or else the node extent grown by
-    the longest edge.
+    the longest edge. Every endpoint answers 400 for a latitude outside -90 to 90 or a
+    longitude outside -180 to 180.
   license:
     name: AGPL-3.0-or-later
     url: https://www.gnu.org/licenses/agpl-3.0.html
@@ -402,7 +403,8 @@ paths:
       description: >-
         Snap a noisy GPS trace onto the loaded routing graph with a hidden Markov
         model. The graph is indexed as one segment per road, so a two-way road
-        counts once. Coordinates in the response are [lon, lat]. Only `lat` and
+        counts once. Only roads open to `profile` are matched, and the first request with
+        a profile takes longer because its roads are indexed then. Coordinates in the response are [lon, lat]. Only `lat` and
         `lon` steer the match, the other trace point fields are accepted and unused.
       requestBody:
         required: true
@@ -455,6 +457,7 @@ paths:
                           description: Null where no road was within the search radius
                   matched_route:
                     type: array
+                    description: The snapped points, without the points that have no road nearby
                     items:
                       $ref: '#/components/schemas/LonLatPair'
                   confidence:
@@ -462,6 +465,7 @@ paths:
                     description: 0 to 1, the mean fit of the matched points
                   total_distance_m:
                     type: number
+                    description: Length of `matched_route`
                   road_segments:
                     type: array
                     description: Roads the trace ran along, longest first
@@ -479,7 +483,7 @@ paths:
                         speed_kmh:
                           type: number
         '400':
-          description: Empty or oversized trace (max 1000 points), or a bad profile or radius
+          description: Empty or oversized trace (max 1000 points), or a bad coordinate, profile or radius
           content:
             application/json:
               schema:
@@ -907,6 +911,7 @@ components:
 
     MatchProfile:
       type: string
+      description: driving is cars, or trucks on a server started with `--profile truck`
       enum: [driving, walking, cycling]
       default: driving
 
@@ -1132,6 +1137,18 @@ components:
         headway_s:
           type: [integer, 'null']
           description: Set when the feed gives only a headway, so the times are approximate
+        live:
+          type: boolean
+          description: >-
+            Whether the trip has a live update that is at most 5 minutes old. The times then
+            include its delay.
+        alerts:
+          type: array
+          description: >-
+            Alerts for the trip, its route, or the stop where the ride starts or ends, that are
+            active during the ride
+          items:
+            $ref: '#/components/schemas/TransitAlert'
         from:
           allOf:
             - $ref: '#/components/schemas/TransitPlace'
@@ -1162,6 +1179,28 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/LatLonPair'
+
+    TransitAlert:
+      type: object
+      properties:
+        header:
+          $ref: '#/components/schemas/Translations'
+        description:
+          $ref: '#/components/schemas/Translations'
+        url:
+          $ref: '#/components/schemas/Translations'
+
+    Translations:
+      type: array
+      description: The same text in each language of the feed, empty when the feed has none
+      items:
+        type: object
+        properties:
+          language:
+            type: [string, 'null']
+            description: BCP 47 code
+          text:
+            type: string
 
     TransitPlace:
       type: object

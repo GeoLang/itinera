@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 
 use crate::day_timetable::DayTimetable;
 use crate::stop_walks::{Changes, StopWalk};
-use crate::timetable::StopPattern;
 
 const NEVER: i32 = i32::MAX;
 
@@ -27,7 +26,6 @@ pub(crate) struct StopArrival {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Search<'network> {
-    pub patterns: &'network [StopPattern],
     pub day: &'network DayTimetable,
     pub changes: &'network Changes,
 }
@@ -159,7 +157,7 @@ impl Search<'_> {
             let first_s = ends.departure_s + walk_s;
             for at_stop in self.day.lines_at(walk.stop as usize) {
                 let line = &self.day.lines[at_stop.line];
-                let stops = &self.patterns[line.pattern as usize].stops;
+                let stops = &self.day.patterns[line.pattern as usize].stops;
                 if !stops[at_stop.position].allows_boarding() {
                     continue;
                 }
@@ -219,7 +217,7 @@ impl Search<'_> {
             let mut reached: Vec<u32> = Vec::new();
             let mut last_stop = None;
             for (line, first_position) in self.lines_to_scan(&stops_to_board) {
-                let pattern = &self.patterns[self.day.lines[line].pattern as usize];
+                let pattern = &self.day.patterns[self.day.lines[line].pattern as usize];
                 let mut riding: Option<(usize, usize)> = None;
                 for (position, pattern_stop) in
                     pattern.stops.iter().enumerate().skip(first_position)
@@ -325,7 +323,7 @@ impl Search<'_> {
             let (previous, round) = (&pair[0], &pair[1]);
             let stop = alighted_at.expect("a round before the first ride has no change");
             let ride = round.rides[stop].expect("the stop was reached in this round");
-            let pattern = &self.patterns[self.day.lines[ride.line].pattern as usize];
+            let pattern = &self.day.patterns[self.day.lines[ride.line].pattern as usize];
             let boarded_at = pattern.stops[ride.board].stop as usize;
             alighted_at = previous.changed_from[boarded_at].map(|stop| stop as usize);
             rides.push(ride);

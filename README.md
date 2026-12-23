@@ -14,9 +14,9 @@ The routing crates have no C dependencies. The server's JWT stack pulls in `aws-
 
 - **Dijkstra and A\***: A\* uses a haversine heuristic.
 - **Contraction hierarchies**: bidirectional query over a hierarchy prebuilt with `itinera preprocess`, unpacked to a full path with turn-by-turn steps.
-- **Turn restrictions**: no-turn and only-turn relations from OSM and their `except` tag, enforced by Dijkstra, A\* and the hierarchy. Pedestrians ignore them.
+- **Turn restrictions**: no-turn and only-turn relations from OSM and their `except` tag, enforced by routes, isochrones, travel time matrices and closest facility searches. Pedestrians ignore them.
 - **Isochrones**: concave hull around the start and the nodes reachable within a time budget.
-- **OSM import**: XML and PBF into a compressed sparse row graph with a reverse index, saved with postcard.
+- **OSM import**: XML and PBF into a compressed sparse row graph with a reverse index, saved with postcard. A file without roads fails the import.
 - **Profiles**: car, bicycle, pedestrian and truck speed tables, see [Routing Profiles](#routing-profiles).
 - **Turn-by-turn**: one step for each stretch of road, with its start and the maneuver there.
 - **Map matching**: HMM snapping of GPS traces onto the loaded graph.
@@ -96,11 +96,21 @@ curl -fsS 'http://127.0.0.1:5000/transit/plan?from=43.7311,7.4197&to=43.7475,7.4
 curl -fsS 'http://127.0.0.1:5000/transit/isochrone?lat=43.7311&lon=7.4197&departure=2026-12-22T08:30&max_seconds=900'
 ```
 
-`departure` is local time in the feed's time zone, without an offset. `window_minutes=60` with it returns every good departure in the next hour. `arrival` in place of `departure` returns the latest departures that arrive by that time. All feeds must be in the same time zone. The directory is checked every minute, and a new or changed zip is loaded without a restart. If it does not load, the feeds in use stay and `load_error` in `/transit/feeds` has the reason. Most feeds cover a few weeks, and a departure outside their dates answers 400 with those dates. `wheelchair=true` gives step-free trips only, on `/transit/plan` and `/transit/isochrone`.
+`departure` is local time in the feed's time zone, without an offset. `window_minutes=60` with it returns every good departure in the next hour. `arrival` in place of `departure` returns the latest departures that arrive by that time. All feeds must be in the same time zone. The directory is checked every minute, and a new or changed zip is loaded without a restart. If it does not load, the feeds in use stay and `load_error` in `/transit/feeds` has the reason. Most feeds cover a few weeks, and a departure outside their dates answers 400 with those dates. Trips that run past midnight on the last date are still found. `wheelchair=true` gives step-free trips only, on `/transit/plan` and `/transit/isochrone`.
+
+`--trip-updates` and `--service-alerts` take the URL of a GTFS-Realtime feed, and can be repeated:
+
+```bash
+itinera serve --bind 127.0.0.1:5000 --graph graph.bin --gtfs gtfs \
+  --trip-updates 'https://gtfsrt.ttc.ca/trips/update?format=binary' \
+  --service-alerts 'https://gtfsrt.ttc.ca/alerts/all?format=binary'
+```
+
+Each is read every 30 s, and plans and isochrones then use the delays, cancellations and skipped stops. With several zips, put the name of one before the URL, like `ttc.zip=https://...`. When a feed cannot be read, its last message is used until it is 5 minutes old, then the timetable. The reason is logged.
 
 ### Docker
 
-Tagged releases publish `ghcr.io/geolang/itinera` and prebuilt binaries for Linux and macOS on x86_64 and aarch64. The image serves `/data/graph.bin` on port 3000. If the graph is missing and `/data/region.osm.pbf` exists, it imports that first, so `/data` must be writable. GTFS zips in `/data/gtfs` are loaded too.
+Tagged releases publish `ghcr.io/geolang/itinera` and prebuilt binaries for Linux and macOS on x86_64 and aarch64. The image serves `/data/graph.bin` on port 3000. If the graph is missing and `/data/region.osm.pbf` exists, it imports that first, so `/data` must be writable. GTFS zips in `/data/gtfs` are loaded too, with the live feeds in `GTFS_TRIP_UPDATES_URLS` and `GTFS_SERVICE_ALERTS_URLS`, both lists of URLs separated by spaces.
 
 ```bash
 mkdir -p data
@@ -139,9 +149,13 @@ The full request and response shapes are in [docs/openapi.yaml](docs/openapi.yam
 
 **Public transit:** `/transit/plan` returns every journey for which no other one leaves as late and arrives as early with as few rides, ordered by arrival, or by departure with the latest first for `arrival`. `window_minutes` is 1 to 120. A journey in the window is left out when one that leaves later, also after the window, arrives as early with as few rides. `max_walk_s` (default 900, at most 1800) limits the first and the last walk. Walks between stops take at most 10 minutes, and a change takes 60 s on top of the walk. Inside a station with `pathways.txt` data, walks between platforms and to the street take the time of the pathways and go through an entrance. Without it, platforms of one station are at least 120 s apart, and a subway platform is at least 120 s from the station's entrances, or from the closest street when no entrance is listed. Any other platform is reached straight from the closest street. `transfers.txt` rows for a route or a trip and `stop_times.txt` rows with a pickup window are skipped, and so are trips with one stop. They are counted in `/transit/feeds`. Any other row that cannot be read fails the load, and `load_error` in `/transit/feeds` has the file and the line.
 
+A ride has `live` true when its trip has a live update that is at most 5 minutes old. A delay carries to the later stops until the next update. An update that does not fit the timetable, an added trip and a replacement trip are left out. `alerts` of a ride are the ones for its trip, its route, or the stop where it starts or ends, that are active during the ride. Each has `header`, `description` and `url`, all lists of `{language, text}`. An alert for a whole agency is left out.
+
 `/transit/isochrone` takes `max_seconds` from 1 to 7200 and `max_walk_s` as above, for the walk from the start and from each stop. It is for that one departure. `areas` is a list of polygons, each a list of closed rings of `[lat, lon]` with the holes after the outer ring. Each reaches 50 m past the junctions and stops that can be reached. `reachable_stops` counts the stops reached by vehicle.
 
 `wheelchair=true` on both uses only trips with `wheelchair_accessible` 1 and gets on and off only at stops with `wheelchair_boarding` 1. A platform or entrance without a value has the one of its station. Walks leave out `steps` in the street, and stairs, escalators and entrances not marked accessible in stations. They are timed at the same 5 km/h, and slope, kerbs, surface and width are not checked. When a feed does not say whether a trip, stop or entrance is accessible, it is left out. `left_out_for_wheelchair` in the answer, and for each feed in `/transit/feeds`, has the counts: `trips_without_information`, `stops_without_information`, `entrances_without_information`, and `accessible_stops_without_step_free_way` for stops marked accessible where the feed lists no step-free way in, or none out. With no step-free trip `/transit/plan` answers 404, and the message has the counts. The first request with `wheelchair=true` after a feed is loaded takes longer, since the step-free walks between stops are computed then.
+
+**Coordinates:** a latitude outside -90 to 90 or a longitude outside -180 to 180 answers 400 on every endpoint.
 
 **Authentication:** with `ITINERA_JWT_SECRET` set, every endpoint except `/health`, `/healthz`, `/readyz` and `/metrics` needs an `Authorization: Bearer` header holding an HS256 JWT signed with that secret, carrying `sub`, `exp` and `role` claims. The server refuses to start when the secret is blank or under 32 bytes. With the variable unset it answers every request. `docker-compose.yml` takes it from the environment and falls back to a published development secret, so set your own before exposing the service. `openssl rand -hex 32` makes one.
 
@@ -153,7 +167,7 @@ curl -X POST http://localhost:5000/network/od-matrix \
   -d '{"origins":[{"lat":48.8566,"lon":2.3522}],"destinations":[{"lat":48.8738,"lon":2.2950}]}'
 ```
 
-**Map matching:** `POST /match` takes a `trace` of `{"lat": ..., "lon": ...}` points, each optionally carrying `timestamp`, `accuracy_m`, `speed_mps` and `bearing_deg`, which are accepted but do not steer the match. The optional `profile` is `driving` (default), `walking` or `cycling`, and `search_radius_m` (default 50, max 1000) sets how far from a point the matcher looks for roads. A trace holds 1 to 1000 points. The graph is indexed as one segment per road, so a two-way road counts once. The response gives the snapped points with their road names, the matched route, a confidence from 0 to 1, the total distance, and the roads the trace ran along with their travel times under the requested profile.
+**Map matching:** `POST /match` takes a `trace` of `{"lat": ..., "lon": ...}` points, each optionally carrying `timestamp`, `accuracy_m`, `speed_mps` and `bearing_deg`, which are accepted but do not steer the match. The optional `profile` is `driving` (default), `walking` or `cycling`, and `search_radius_m` (default 50, max 1000) sets how far from a point the matcher looks for roads. A trace holds 1 to 1000 points. The graph is indexed as one segment per road, so a two-way road counts once. Each profile has an index of the roads open to it, which is built at the first request with that profile, so that request takes longer. The index stays in memory: for a graph of Toronto, 141 MB for `driving`, 144 MB for `cycling` and 254 MB for `walking`. The response gives the snapped points with their road names, the matched route through them, a confidence from 0 to 1, the total distance, and the roads the trace ran along with their travel times under the requested profile.
 
 ```bash
 curl -X POST http://localhost:5000/match \
@@ -189,7 +203,6 @@ Measured with `cargo bench -p itinera-core --bench performance_targets` on a 24-
 | OSM XML import | 116 ms | 4.8 MiB XML, 261k edges | none set |
 | CH preprocessing | 3.6 s | 576 nodes, 1746 shortcuts | < 5 min |
 | Point-to-point query (CH) | 170 us | 576 nodes, corner to corner | < 1 ms |
-| Isochrone (10 min budget) | 7.0 ms | 11k of 262k nodes reached | < 50 ms |
 | Binary graph save and load | 56 ms and 90 ms | 56 MiB | < 2 s load |
 | Memory | not measured | serialized size is 56 MiB at 1.05M edges | < 2 GB |
 
@@ -205,7 +218,7 @@ CH preprocessing time grows steeply with node count because the node ordering re
 
 Speeds in km/h. On a road with a `maxspeed`, cars drive at 85 % of it. `maxspeed:forward`, `maxspeed:backward`, mph and values such as `CA:urban` and `FR:zone30` are read. Without one, ramps are driven at half the speed of their class. A car loses 3 s at each `traffic_signals` or `stop` node, and 3.5 s at each intersection of three or more streets, except on motorways and trunk roads. Service roads do not count as streets there. Trucks drive like cars, but never over 90 km/h. These times are used by every endpoint, including `/match` and contraction hierarchies.
 
-`*_link` roads take their parent's class, `road` counts as unclassified, and `living_street` as service. `path`, `pedestrian` and `corridor` count as footway. A bicycle may use a footway only with `bicycle` set to `yes`, `designated` or `permissive`. Footways and cycleways that no street open to pedestrians leads to are left out. Import skips every other `highway` value, including `track`. `/match` uses only roads open to the server's `--profile`, so with cars it never matches a footway. A road whose `access`, `vehicle`, `motor_vehicle`, `motorcar`, `hgv`, `bicycle` or `foot` tag is `no`, `private` or reserved for buses, farming, forestry, military or emergency use is closed to the profiles that tag covers. Pedestrians go both ways along one-way roads, every other profile follows them. Truck weight and height limits are not checked. `bike`, `foot`, `walk` and `hgv` are accepted as profile aliases.
+`*_link` roads take their parent's class, `road` counts as unclassified, and `living_street` as service. `path`, `pedestrian` and `corridor` count as footway. A bicycle may use a footway only with `bicycle` set to `yes`, `designated` or `permissive`. Footways and cycleways that no street open to pedestrians leads to are left out. Import skips every other `highway` value, including `track`. `/match` uses only roads open to its own `profile`: `driving` is cars, or trucks on a server started with `--profile truck`, and it never matches a footway. A road whose `access`, `vehicle`, `motor_vehicle`, `motorcar`, `hgv`, `bicycle` or `foot` tag is `no`, `private` or reserved for buses, farming, forestry, military or emergency use is closed to the profiles that tag covers. Pedestrians go both ways along one-way roads, every other profile follows them. Truck weight and height limits are not checked. `bike`, `foot`, `walk` and `hgv` are accepted as profile aliases.
 
 ### What drive times represent
 

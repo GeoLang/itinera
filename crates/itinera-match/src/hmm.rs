@@ -7,9 +7,7 @@ use uuid::Uuid;
 
 use crate::geo::lon_lat_coord;
 use crate::network::RoadNetwork;
-use crate::types::{
-    GpsPoint, MapMatchRequest, MapMatchResult, MatchProfile, MatchedPoint, MatchedSegment,
-};
+use crate::types::{GpsPoint, MapMatchRequest, MapMatchResult, MatchedPoint, MatchedSegment};
 
 const GPS_NOISE_SIGMA_M: f64 = 4.07;
 const TRANSITION_BETA: f64 = 2.0;
@@ -81,15 +79,12 @@ pub fn match_trace(request: &MapMatchRequest, network: &RoadNetwork) -> MapMatch
                 distance_from_road_m: *dist,
                 road_name: Some(seg.name.clone()),
             });
-            route.push(*snap);
-
-            if t > 0
-                && let Some(prev) = route.get(route.len().wrapping_sub(2))
-            {
-                let d = lon_lat_coord(*prev).distance_to(lon_lat_coord(*snap));
+            if let Some(previous) = route.last() {
+                let d = lon_lat_coord(*previous).distance_to(lon_lat_coord(*snap));
                 total_distance += d;
                 *segment_distances.entry(*seg_idx).or_insert(0.0) += d;
             }
+            route.push(*snap);
 
             let conf = (-0.5 * (dist / GPS_NOISE_SIGMA_M).powi(2)).exp();
             confidence_sum += conf;
@@ -102,7 +97,6 @@ pub fn match_trace(request: &MapMatchRequest, network: &RoadNetwork) -> MapMatch
             distance_from_road_m: 0.0,
             road_name: None,
         });
-        route.push([gps.longitude, gps.latitude]);
     }
 
     let confidence = if confidence_count > 0 {
@@ -114,11 +108,7 @@ pub fn match_trace(request: &MapMatchRequest, network: &RoadNetwork) -> MapMatch
     let mut road_segments = Vec::new();
     for (seg_idx, dist_m) in &segment_distances {
         let seg = &network.segments[*seg_idx];
-        let speed = match request.profile {
-            MatchProfile::Driving => seg.average_speed_kmh,
-            MatchProfile::Cycling => seg.average_speed_kmh.min(25.0),
-            MatchProfile::Walking => 5.0,
-        };
+        let speed = seg.average_speed_kmh;
         let duration = if speed > 0.0 {
             dist_m / (speed * 1000.0 / 3600.0)
         } else {
@@ -246,7 +236,6 @@ mod tests {
                     bearing_deg: None,
                 },
             ],
-            profile: MatchProfile::Driving,
             search_radius_m: 200.0,
         };
         let result = match_trace(&req, &network);
@@ -260,7 +249,6 @@ mod tests {
         let network = RoadNetwork::demo();
         let req = MapMatchRequest {
             trace: vec![],
-            profile: MatchProfile::Driving,
             search_radius_m: 50.0,
         };
         let result = match_trace(&req, &network);
@@ -284,20 +272,23 @@ mod tests {
         )
     }
 
+    fn trace_of(points: &[(f64, f64)]) -> Vec<GpsPoint> {
+        points
+            .iter()
+            .map(|&(latitude, longitude)| GpsPoint {
+                latitude,
+                longitude,
+                timestamp: None,
+                accuracy_m: None,
+                speed_mps: None,
+                bearing_deg: None,
+            })
+            .collect()
+    }
+
     fn matched_road_names(network: &RoadNetwork, trace: &[(f64, f64)]) -> Vec<Option<String>> {
         let request = MapMatchRequest {
-            trace: trace
-                .iter()
-                .map(|&(latitude, longitude)| GpsPoint {
-                    latitude,
-                    longitude,
-                    timestamp: None,
-                    accuracy_m: None,
-                    speed_mps: None,
-                    bearing_deg: None,
-                })
-                .collect(),
-            profile: MatchProfile::Driving,
+            trace: trace_of(trace),
             search_radius_m: 50.0,
         };
         match_trace(&request, network)
@@ -331,6 +322,24 @@ mod tests {
             matched_road_names(&network, &[off_road, (48.0, 2.004), (48.0, 2.005)]),
             [None, near.clone(), near]
         );
+    }
+
+    #[test]
+    fn a_point_with_no_road_nearby_adds_nothing_to_the_distance() {
+        let network = two_parallel_roads([("Far", 48.1), ("Near", 48.0)]);
+        let request = MapMatchRequest {
+            trace: trace_of(&[(48.0, 2.001), (48.02, 2.003), (48.0, 2.005)]),
+            search_radius_m: 50.0,
+        };
+
+        let result = match_trace(&request, &network);
+
+        let expected_m = Coord::new(48.0, 2.001).distance_to(Coord::new(48.0, 2.005));
+        assert!((result.total_distance_m - expected_m).abs() < 1e-6);
+        assert_eq!(result.road_segments.len(), 1);
+        assert!((result.road_segments[0].distance_m - expected_m).abs() < 1e-6);
+        assert_eq!(result.matched_route, [[2.001, 48.0], [2.005, 48.0]]);
+        assert_eq!(result.matched_points[1].road_name, None);
     }
 
     #[test]
@@ -370,7 +379,6 @@ mod tests {
                     bearing_deg: None,
                 },
             ],
-            profile: MatchProfile::Driving,
             search_radius_m: 200.0,
         };
         let req_mission = MapMatchRequest {
@@ -392,7 +400,6 @@ mod tests {
                     bearing_deg: None,
                 },
             ],
-            profile: MatchProfile::Driving,
             search_radius_m: 200.0,
         };
 

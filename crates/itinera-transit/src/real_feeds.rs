@@ -7,6 +7,7 @@ use jiff::ToSpan;
 use jiff::civil::{Date, date};
 
 use crate::day_timetable::{DayTimetable, SECONDS_PER_DAY, seconds_between};
+use crate::live::LiveTimes;
 use crate::network::{DEFAULT_MAX_WALK_S, TransitNetwork, TripRequest, TripTime};
 use crate::raptor::{Ends, Search};
 use crate::stop_walks::{Place, StopWalk, StopWalks, direct_walk_s};
@@ -361,7 +362,7 @@ fn compare_with_connection_scan(city: &str, traveller: Traveller, expected: &Fee
         date(2027, 1, 1),
     ] {
         let connections = reference.connections_around(day, traveller);
-        let day_timetable = DayTimetable::build(timetable, day, traveller);
+        let day_timetable = DayTimetable::build(timetable, day, traveller, &LiveTimes::default());
         for _ in 0..250 {
             let departure_s = random.below(SECONDS_PER_DAY as usize) as i32;
             let mut stop = || random.below(stop_count) as u32;
@@ -382,7 +383,6 @@ fn compare_with_connection_scan(city: &str, traveller: Traveller, expected: &Fee
                 direct_walk_s: None,
             };
             let search = Search {
-                patterns: &timetable.patterns,
                 day: &day_timetable,
                 changes: &walks.changes,
             };

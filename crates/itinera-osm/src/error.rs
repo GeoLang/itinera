@@ -7,11 +7,11 @@ pub enum OsmError {
     Io(#[from] std::io::Error),
 
     #[error("XML parse error: {0}")]
-    XmlParse(String),
+    XmlParse(#[from] quick_xml::Error),
 
-    #[error("missing node reference: {0}")]
-    MissingNode(i64),
+    #[error("no valid {name} attribute in <{tag}>")]
+    InvalidAttribute { name: String, tag: String },
 
-    #[error("unsupported format: {0}")]
-    UnsupportedFormat(String),
+    #[error("the OSM file has no roads that can be imported")]
+    NoRoads,
 }

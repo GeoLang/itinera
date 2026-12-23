@@ -229,7 +229,7 @@ impl<'table> Row<'table> {
     }
 }
 
-fn seconds_of(time: &str) -> Option<u32> {
+pub(crate) fn seconds_of(time: &str) -> Option<u32> {
     let mut parts = time.split(':');
     let (hours, minutes, seconds) = (parts.next()?, parts.next()?, parts.next()?);
     let has_right_lengths =

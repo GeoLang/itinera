@@ -12,5 +12,6 @@ itinera-graph = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 osmpbf = "0.3"
+quick-xml = "0.42"
 
 [dev-dependencies]

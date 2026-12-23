@@ -1,11 +1,13 @@
+use std::collections::HashMap;
 use std::fmt;
-use std::ops::Add;
+use std::ops::{Add, Range};
 use std::sync::Arc;
 
 use itinera_graph::Coord;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 
+use crate::day_timetable::SECONDS_PER_DAY;
 use crate::traveller::Traveller;
 
 // gtfs pickup_type and drop_off_type 1 mean boarding or alighting is not allowed
@@ -13,10 +15,12 @@ const NOT_ALLOWED: u8 = 1;
 
 pub(crate) struct Timetable {
     pub feeds: Vec<Feed>,
+    pub ids: Vec<FeedIds>,
     pub time_zone: TimeZone,
     pub stops: Vec<Stop>,
     pub routes: Vec<Arc<Route>>,
-    pub patterns: Vec<StopPattern>,
+    pub patterns: Vec<Arc<StopPattern>>,
+    pub stop_sequences: Vec<Vec<u32>>,
     pub trips: Vec<Trip>,
     pub stop_times: Vec<StopTime>,
     pub shapes: Vec<Shape>,
@@ -26,6 +30,13 @@ pub(crate) struct Timetable {
     pub entrances: Vec<Entrance>,
     pub station_count: usize,
     pub latest_time_s: i32,
+}
+
+pub(crate) struct FeedIds {
+    pub routes: HashMap<String, u32>,
+    pub trips: HashMap<String, Range<u32>>,
+    // a station id has the stops of all its platforms
+    pub stops: HashMap<String, Vec<u32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -164,6 +175,7 @@ impl Route {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct StopPattern {
     pub route: u32,
     pub shape: Option<u32>,
@@ -171,6 +183,14 @@ pub(crate) struct StopPattern {
 }
 
 impl StopPattern {
+    pub fn with_skipped(&self, skipped_stops: &[usize]) -> Self {
+        let mut pattern = self.clone();
+        for &position in skipped_stops {
+            pattern.stops[position].is_skipped = true;
+        }
+        pattern
+    }
+
     pub fn mirrored(&self) -> Self {
         let stops = self.stops.iter().rev().map(|stop| PatternStop {
             pickup_type: stop.drop_off_type,
@@ -184,20 +204,22 @@ impl StopPattern {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct PatternStop {
     pub stop: u32,
     pub pickup_type: u8,
     pub drop_off_type: u8,
     pub shape_distance: Option<f32>,
+    pub is_skipped: bool,
 }
 
 impl PatternStop {
     pub fn allows_boarding(&self) -> bool {
-        self.pickup_type != NOT_ALLOWED
+        !self.is_skipped && self.pickup_type != NOT_ALLOWED
     }
 
     pub fn allows_alighting(&self) -> bool {
-        self.drop_off_type != NOT_ALLOWED
+        !self.is_skipped && self.drop_off_type != NOT_ALLOWED
     }
 }
 
@@ -205,6 +227,7 @@ pub(crate) struct Trip {
     pub pattern: u32,
     pub service: u32,
     pub headsign: Option<Arc<str>>,
+    pub stop_sequences: u32,
     pub first_stop_time: u32,
     pub shift_s: i32,
     pub headway_s: Option<u32>,
@@ -257,12 +280,17 @@ pub(crate) struct Transfer {
 
 #[derive(Clone, Copy)]
 pub(crate) enum TransferRule {
+    Recommended,
     VehicleWaits,
     MinimumTime(u32),
     NotPossible,
 }
 
 impl Timetable {
+    pub fn days_still_running(&self) -> i64 {
+        i64::from(self.latest_time_s / SECONDS_PER_DAY) + 1
+    }
+
     pub fn trip_stop_times(&self, trip: &Trip) -> &[StopTime] {
         let first = trip.first_stop_time as usize;
         &self.stop_times[first..first + self.patterns[trip.pattern as usize].stops.len()]

@@ -1,11 +1,15 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 use std::ops::RangeInclusive;
+use std::str::FromStr;
 
 use itinera_graph::{
     BoundingBox, Coord, DrivingConditions, Edge, Graph, Node, NodeId, TravelMode, TravelModes,
     TurnRestriction,
 };
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::{Reader, XmlVersion};
 
 use crate::error::OsmError;
 use crate::tags::{
@@ -205,109 +209,79 @@ impl OsmImporter {
 
     /// Parse OSM XML from a reader.
     pub fn parse_xml<R: BufRead>(&mut self, reader: R) -> Result<(), OsmError> {
-        let mut current_node: Option<(i64, Vec<(String, String)>)> = None;
-        let mut in_way = false;
-        let mut in_relation = false;
-        let mut current_way: Option<OsmWay> = None;
-        let mut current_relation: Option<OsmRelationBuilder> = None;
+        let mut reader = Reader::from_reader(reader);
+        reader.config_mut().expand_empty_elements = true;
+        let mut buffer = Vec::new();
+        let mut open_element: Option<OpenElement> = None;
 
-        for line in reader.lines() {
-            let line = line?;
-            let trimmed = line.trim();
-
-            if trimmed.starts_with("<bounds ") {
-                self.declared_bounds = parse_bounds(trimmed);
-            }
-            // Parse <node> elements
-            else if trimmed.starts_with("<node ") {
-                if let Some((id, lat, lon)) = parse_node_attrs(trimmed) {
-                    self.osm_nodes.insert(id, Coord::new(lat, lon));
-                    current_node = (!trimmed.ends_with("/>")).then(|| (id, Vec::new()));
-                }
-            } else if trimmed.starts_with("</node>") {
-                if let Some((id, tags)) = current_node.take() {
-                    self.signals_and_stop_signs
-                        .extend(signal_or_stop_sign(&tags).map(|facing| (id, facing)));
-                }
-            } else if let Some((_, tags)) = &mut current_node {
-                tags.extend(parse_tag(trimmed));
-            }
-            // Parse <way> elements
-            else if trimmed.starts_with("<way ") {
-                in_way = true;
-                let way_id = extract_attr(trimmed, "id")
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(0);
-                current_way = Some(OsmWay {
-                    way_id,
-                    node_refs: Vec::new(),
-                    tags: Vec::new(),
-                    highway: String::new(),
-                });
-            } else if trimmed == "</way>" || trimmed.starts_with("</way>") {
-                in_way = false;
-                if let Some(way) = current_way.take()
-                    && !way.highway.is_empty()
-                    && highway_to_road_class(&way.highway) > 0
-                {
-                    self.ways.push(way);
-                }
-            }
-            // Parse <relation> elements (for turn restrictions)
-            else if trimmed.starts_with("<relation ") {
-                in_relation = true;
-                current_relation = Some(OsmRelationBuilder::new());
-            } else if trimmed == "</relation>" || trimmed.starts_with("</relation>") {
-                in_relation = false;
-                if let Some(rel) = current_relation.take()
-                    && let Some(restriction) = rel.build()
-                {
-                    self.restrictions.push(restriction);
-                }
-            } else if in_way {
-                if let Some(ref mut way) = current_way {
-                    if trimmed.starts_with("<nd ") {
-                        if let Some(ref_id) = parse_nd_ref(trimmed) {
-                            way.node_refs.push(ref_id);
+        loop {
+            match reader.read_event_into(&mut buffer)? {
+                Event::Start(tag) => match (tag.name().as_ref(), &mut open_element) {
+                    ("node" | "way" | "relation", None) if is_deleted(&tag)? => {}
+                    ("bounds", None) => self.declared_bounds = Some(parse_bounds(&tag)?),
+                    ("node", None) => {
+                        let id = parsed_attribute(&tag, "id")?;
+                        let coord = Coord::new(
+                            parsed_attribute(&tag, "lat")?,
+                            parsed_attribute(&tag, "lon")?,
+                        );
+                        self.osm_nodes.insert(id, coord);
+                        open_element = Some(OpenElement::Node {
+                            id,
+                            tags: Vec::new(),
+                        });
+                    }
+                    ("way", None) => {
+                        open_element = Some(OpenElement::Way(OsmWay {
+                            way_id: parsed_attribute(&tag, "id")?,
+                            node_refs: Vec::new(),
+                            tags: Vec::new(),
+                            highway: String::new(),
+                        }));
+                    }
+                    ("relation", None) => {
+                        open_element = Some(OpenElement::Relation(OsmRelation::default()));
+                    }
+                    ("tag", Some(element)) => {
+                        element.add_tag(attribute(&tag, "k")?, attribute(&tag, "v")?);
+                    }
+                    ("nd", Some(OpenElement::Way(way))) => {
+                        way.node_refs.push(parsed_attribute(&tag, "ref")?);
+                    }
+                    ("member", Some(OpenElement::Relation(relation))) => {
+                        let id = parsed_attribute(&tag, "ref")?;
+                        let role = attribute(&tag, "role")?;
+                        match attribute(&tag, "type")?.as_str() {
+                            "way" => relation.add_way(&role, id),
+                            "node" => relation.add_node(&role, id),
+                            _ => {}
                         }
-                    } else if trimmed.starts_with("<tag ")
-                        && let Some((k, v)) = parse_tag(trimmed)
-                    {
-                        if k == "highway" {
-                            way.highway = v.clone();
+                    }
+                    _ => {}
+                },
+                Event::End(tag) => {
+                    if matches!(tag.name().as_ref(), "node" | "way" | "relation") {
+                        match open_element.take() {
+                            Some(OpenElement::Node { id, tags }) => self
+                                .signals_and_stop_signs
+                                .extend(signal_or_stop_sign(&tags).map(|facing| (id, facing))),
+                            Some(OpenElement::Way(way)) => {
+                                if highway_to_road_class(&way.highway) > 0 {
+                                    self.ways.push(way);
+                                }
+                            }
+                            Some(OpenElement::Relation(relation)) => {
+                                self.restrictions.extend(relation.restrictions());
+                            }
+                            None => {}
                         }
-                        way.tags.push((k, v));
                     }
                 }
-            } else if in_relation && let Some(ref mut rel) = current_relation {
-                if trimmed.starts_with("<member ") {
-                    let member_type = extract_attr(trimmed, "type").unwrap_or_default();
-                    let member_ref = extract_attr(trimmed, "ref")
-                        .and_then(|s| s.parse::<i64>().ok())
-                        .unwrap_or(0);
-                    let role = extract_attr(trimmed, "role").unwrap_or_default();
-
-                    match (member_type.as_str(), role.as_str()) {
-                        ("way", "from") => rel.from_way = Some(member_ref),
-                        ("way", "to") => rel.to_way = Some(member_ref),
-                        ("node", "via") => rel.via_node = Some(member_ref),
-                        _ => {}
-                    }
-                } else if trimmed.starts_with("<tag ")
-                    && let Some((k, v)) = parse_tag(trimmed)
-                {
-                    if k == "type" {
-                        rel.relation_type = Some(v);
-                    } else if k == "restriction" {
-                        rel.restriction = Some(v);
-                    } else if k == "except" {
-                        rel.except = Some(v);
-                    }
-                }
+                Event::Eof => return Ok(()),
+                _ => {}
             }
+            buffer.clear();
         }
-
-        Ok(())
     }
 
     /// Build a routing graph from the parsed OSM data.
@@ -464,6 +438,9 @@ impl OsmImporter {
             }
         }
 
+        if edges.is_empty() {
+            return Err(OsmError::NoRoads);
+        }
         stats.edges_created = edges.len();
         let mut graph = Graph::build(nodes, edges);
         graph.declared_bounds = self.declared_bounds;
@@ -500,94 +477,130 @@ impl Default for OsmImporter {
     }
 }
 
-/// Builder for parsing OSM relation elements into turn restrictions.
-struct OsmRelationBuilder {
-    from_way: Option<i64>,
-    to_way: Option<i64>,
+enum OpenElement {
+    Node {
+        id: i64,
+        tags: Vec<(String, String)>,
+    },
+    Way(OsmWay),
+    Relation(OsmRelation),
+}
+
+impl OpenElement {
+    fn add_tag(&mut self, key: String, value: String) {
+        match self {
+            Self::Node { tags, .. } => tags.push((key, value)),
+            Self::Way(way) => {
+                if key == "highway" {
+                    way.highway.clone_from(&value);
+                }
+                way.tags.push((key, value));
+            }
+            Self::Relation(relation) => relation.add_tag(&key, &value),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct OsmRelation {
+    from_ways: Vec<i64>,
+    to_ways: Vec<i64>,
     via_node: Option<i64>,
-    relation_type: Option<String>,
-    restriction: Option<String>,
+    is_restriction: bool,
+    restriction_type: Option<String>,
     except: Option<String>,
 }
 
-impl OsmRelationBuilder {
-    fn new() -> Self {
-        Self {
-            from_way: None,
-            to_way: None,
-            via_node: None,
-            relation_type: None,
-            restriction: None,
-            except: None,
+impl OsmRelation {
+    pub(crate) fn add_tag(&mut self, key: &str, value: &str) {
+        match key {
+            "type" => self.is_restriction = value == "restriction",
+            "restriction" => self.restriction_type = Some(value.to_string()),
+            "except" => self.except = Some(value.to_string()),
+            _ => {}
         }
     }
 
-    fn build(self) -> Option<OsmRestriction> {
-        // Only process turn restriction relations
-        let rel_type = self.relation_type.as_deref()?;
-        if rel_type != "restriction" {
-            return None;
+    pub(crate) fn add_way(&mut self, role: &str, way_id: i64) {
+        match role {
+            "from" => self.from_ways.push(way_id),
+            "to" => self.to_ways.push(way_id),
+            _ => {}
         }
+    }
 
-        let restriction = self.restriction?;
-        let from_way = self.from_way?;
-        let to_way = self.to_way?;
-        let via_node = self.via_node?;
+    pub(crate) fn add_node(&mut self, role: &str, node_id: i64) {
+        if role == "via" {
+            self.via_node = Some(node_id);
+        }
+    }
 
-        Some(OsmRestriction {
-            from_way,
-            to_way,
-            via_node,
-            restriction_type: restriction,
-            except: self.except,
-        })
+    pub(crate) fn restrictions(self) -> Vec<OsmRestriction> {
+        let (true, Some(restriction_type), Some(via_node)) =
+            (self.is_restriction, self.restriction_type, self.via_node)
+        else {
+            return Vec::new();
+        };
+        // osm allows several from ways in a no_entry and several to ways in a no_exit
+        self.from_ways
+            .iter()
+            .flat_map(|&from_way| self.to_ways.iter().map(move |&to_way| (from_way, to_way)))
+            .map(|(from_way, to_way)| OsmRestriction {
+                from_way,
+                to_way,
+                via_node,
+                restriction_type: restriction_type.clone(),
+                except: self.except.clone(),
+            })
+            .collect()
     }
 }
 
-/// Parse id, lat, lon from a <node> element.
-fn parse_node_attrs(line: &str) -> Option<(i64, f64, f64)> {
-    let id = extract_attr(line, "id")?.parse::<i64>().ok()?;
-    let lat = extract_attr(line, "lat")?.parse::<f64>().ok()?;
-    let lon = extract_attr(line, "lon")?.parse::<f64>().ok()?;
-    Some((id, lat, lon))
-}
-
-// <bounds minlat=".." minlon=".." maxlat=".." maxlon=".."/>
-fn parse_bounds(line: &str) -> Option<BoundingBox> {
-    let corner = |attr: &str| extract_attr(line, attr)?.parse::<f64>().ok();
-    Some(BoundingBox::from_corners(
-        corner("minlat")?,
-        corner("minlon")?,
-        corner("maxlat")?,
-        corner("maxlon")?,
+fn parse_bounds(tag: &BytesStart) -> Result<BoundingBox, OsmError> {
+    Ok(BoundingBox::from_corners(
+        parsed_attribute(tag, "minlat")?,
+        parsed_attribute(tag, "minlon")?,
+        parsed_attribute(tag, "maxlat")?,
+        parsed_attribute(tag, "maxlon")?,
     ))
 }
 
-/// Parse ref from <nd ref="..."/>.
-fn parse_nd_ref(line: &str) -> Option<i64> {
-    extract_attr(line, "ref")?.parse::<i64>().ok()
+fn invalid_attribute(tag: &BytesStart, name: &str) -> OsmError {
+    OsmError::InvalidAttribute {
+        name: name.to_string(),
+        tag: tag.to_string(),
+    }
 }
 
-/// Parse k,v from <tag k="..." v="..."/>.
-fn parse_tag(line: &str) -> Option<(String, String)> {
-    let k = extract_attr(line, "k")?;
-    let v = extract_attr(line, "v")?;
-    Some((k, v))
+fn parsed_attribute<T: FromStr>(tag: &BytesStart, name: &str) -> Result<T, OsmError> {
+    attribute(tag, name)?
+        .parse()
+        .map_err(|_| invalid_attribute(tag, name))
 }
 
-/// Extract an XML attribute value.
-fn extract_attr(line: &str, attr: &str) -> Option<String> {
-    let pattern = format!("{attr}=\"");
-    let start = line.find(&pattern)? + pattern.len();
-    let rest = &line[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+fn attribute(tag: &BytesStart, name: &str) -> Result<String, OsmError> {
+    optional_attribute(tag, name)?.ok_or_else(|| invalid_attribute(tag, name))
+}
+
+fn is_deleted(tag: &BytesStart) -> Result<bool, OsmError> {
+    // josm keeps deleted objects in its files until they are uploaded
+    Ok(optional_attribute(tag, "action")?.as_deref() == Some("delete"))
+}
+
+fn optional_attribute(tag: &BytesStart, name: &str) -> Result<Option<String>, OsmError> {
+    let attribute = tag
+        .try_get_attribute(name)
+        .map_err(quick_xml::Error::from)?;
+    let value = attribute
+        .map(|attribute| attribute.normalized_value(XmlVersion::Implicit1_0))
+        .transpose()?;
+    Ok(value.map(Cow::into_owned))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use itinera_graph::SpeedProfile;
+    use itinera_graph::{DirectedWay, SpeedProfile};
 
     const SAMPLE_OSM: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 <osm version="0.6">
@@ -842,6 +855,126 @@ mod tests {
     }
 
     #[test]
+    fn a_restriction_with_several_ways_on_one_side_bans_each_pair() {
+        let graph = graph_from(
+            r#"<osm version="0.6">
+  <node id="1" lat="48.00" lon="2.00"/>
+  <node id="2" lat="48.00" lon="2.01"/>
+  <node id="3" lat="48.00" lon="2.02"/>
+  <node id="4" lat="48.01" lon="2.01"/>
+  <way id="100"><nd ref="1"/><nd ref="2"/><tag k="highway" v="primary"/></way>
+  <way id="101"><nd ref="3"/><nd ref="2"/><tag k="highway" v="primary"/></way>
+  <way id="102"><nd ref="2"/><nd ref="4"/><tag k="highway" v="primary"/></way>
+  <relation id="1000">
+    <member type="way" ref="100" role="from"/>
+    <member type="way" ref="101" role="from"/>
+    <member type="node" ref="2" role="via"/>
+    <member type="way" ref="102" role="to"/>
+    <tag k="type" v="restriction"/>
+    <tag k="restriction" v="no_entry"/>
+  </relation>
+  <relation id="1001">
+    <member type="way" ref="102" role="from"/>
+    <member type="node" ref="2" role="via"/>
+    <member type="way" ref="100" role="to"/>
+    <member type="way" ref="101" role="to"/>
+    <tag k="type" v="restriction"/>
+    <tag k="restriction" v="no_exit"/>
+  </relation>
+</osm>"#,
+        );
+
+        let junction = graph.nodes.iter().find(|node| node.osm_id == 2).unwrap();
+        let is_banned = |(from_way, from_against), (to_way, to_against)| {
+            graph.turn_is_banned(
+                junction.id,
+                DirectedWay::new(from_way, from_against),
+                DirectedWay::new(to_way, to_against),
+                TravelMode::Car,
+            )
+        };
+        for way in [100, 101] {
+            assert!(is_banned((way, false), (102, false)), "from {way}");
+            assert!(is_banned((102, true), (way, true)), "to {way}");
+        }
+        assert!(!is_banned((100, false), (101, true)));
+    }
+
+    #[test]
+    fn single_quotes_entities_and_several_elements_on_a_line_are_read() {
+        let graph = graph_from(
+            "<?xml version='1.0' encoding='UTF-8'?>
+<osm version='0.6' generator='JOSM'><bounds minlat='48.8' minlon='2.2' maxlat='48.9' maxlon='2.4'
+   origin='test'/><node id='-1' action='modify' lat='48.85' lon='2.30'/><node id='2' lat='48.86' lon='2.31'/>
+  <way id='-100'><nd ref='-1'/><nd ref='2'/>
+    <tag k='highway' v='primary'/>
+    <tag
+      k='name' v='King&apos;s &amp; Queen&#39;s \"Road\"'/></way>
+</osm>",
+        );
+
+        assert_eq!(graph.coverage().unwrap().max_lat, 48.9);
+        assert_eq!(graph.num_edges(), 2);
+        assert_eq!(graph.edges[0].way_id, -100);
+        assert_eq!(
+            graph.edges[0].name.as_deref(),
+            Some("King's & Queen's \"Road\"")
+        );
+    }
+
+    #[test]
+    fn objects_deleted_in_josm_are_not_imported() {
+        let graph = graph_from(
+            "<osm version='0.6'>
+  <node id='1' lat='48.00' lon='2.00'/>
+  <node id='2' lat='48.00' lon='2.01'/>
+  <node id='3' lat='48.00' lon='2.02'/>
+  <node id='4' action='delete' lat='48.01' lon='2.01'><tag k='highway' v='stop'/></node>
+  <way id='100' action='modify'><nd ref='1'/><nd ref='2'/><tag k='highway' v='primary'/></way>
+  <way id='101'><nd ref='2'/><nd ref='3'/><tag k='highway' v='primary'/></way>
+  <way id='102' action='delete'><nd ref='1'/><nd ref='3'/><tag k='highway' v='primary'/></way>
+  <way id='103'><nd ref='3'/><nd ref='4'/><tag k='highway' v='primary'/></way>
+  <relation id='1000' action='delete'>
+    <member type='way' ref='100' role='from'/>
+    <member type='node' ref='2' role='via'/>
+    <member type='way' ref='101' role='to'/>
+    <tag k='type' v='restriction'/>
+    <tag k='restriction' v='no_straight_on'/>
+  </relation>
+</osm>",
+        );
+
+        let mut ways: Vec<i64> = graph.edges.iter().map(|edge| edge.way_id).collect();
+        ways.sort_unstable();
+        ways.dedup();
+        assert_eq!(ways, [100, 101]);
+        let junction = graph.nodes.iter().find(|node| node.osm_id == 2).unwrap();
+        assert!(!graph.turn_is_banned(
+            junction.id,
+            DirectedWay::new(100, false),
+            DirectedWay::new(101, false),
+            TravelMode::Car,
+        ));
+    }
+
+    #[test]
+    fn a_file_without_roads_or_with_broken_xml_fails_the_import() {
+        let error = |xml: &str| {
+            let mut importer = OsmImporter::new();
+            match importer.parse_xml(xml.as_bytes()) {
+                Ok(()) => importer.build_graph().err().unwrap().to_string(),
+                Err(error) => error.to_string(),
+            }
+        };
+
+        let node = r#"<node id="1" lat="48.0" lon="2.0"/>"#;
+        assert!(error(&format!("<osm>{node}</osm>")).contains("no roads"));
+        assert!(error(&format!("<osm>{node}</way>")).contains("XML"));
+        let bad_latitude = error(r#"<osm><node id="1" lat="north" lon="2.0"/></osm>"#);
+        assert!(bad_latitude.contains("lat"), "{bad_latitude}");
+    }
+
+    #[test]
     fn both_directions_of_a_two_way_road_list_their_shape_points_in_travel_order() {
         let graph = bent_road("");
         let (first, second) = (Coord::new(48.01, 2.01), Coord::new(48.02, 2.01));
@@ -1090,12 +1223,5 @@ mod tests {
             assert_eq!(from.lat, 48.0 + edge.way_id as f64 * 0.01);
             assert_eq!(to.lat, from.lat);
         }
-    }
-
-    #[test]
-    fn test_extract_attr() {
-        let line = r#"<node id="12345" lat="48.8" lon="2.3"/>"#;
-        assert_eq!(extract_attr(line, "id"), Some("12345".to_string()));
-        assert_eq!(extract_attr(line, "lat"), Some("48.8".to_string()));
     }
 }

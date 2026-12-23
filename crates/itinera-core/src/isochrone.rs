@@ -1,11 +1,11 @@
-use std::cmp::Ordering;
-use std::collections::BinaryHeap;
+use std::collections::HashSet;
 
 use geo::ConcaveHull;
 use geo::concave_hull::ConcaveHullOptions;
 use itinera_graph::{Coord, Graph, NodeId, RoadPoint, SpeedProfile};
 
-use crate::search_end::search_starts;
+use crate::astar::search;
+use crate::search_end::{SearchEnd, search_starts};
 
 /// Default hull concavity. Lower values hug the network more closely, infinity gives a convex hull.
 pub const DEFAULT_CONCAVITY: f64 = 1.0;
@@ -19,88 +19,26 @@ pub struct IsochroneResult {
     pub boundary: Vec<Coord>,
 }
 
-#[derive(Debug, Clone)]
-struct IsoState {
-    cost: f64,
-    node: NodeId,
-}
-
-impl PartialEq for IsoState {
-    fn eq(&self, other: &Self) -> bool {
-        self.cost == other.cost
-    }
-}
-
-impl Eq for IsoState {}
-
-impl PartialOrd for IsoState {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for IsoState {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other
-            .cost
-            .partial_cmp(&self.cost)
-            .unwrap_or(Ordering::Equal)
-    }
-}
-
 pub(crate) fn nodes_within(
     graph: &Graph,
-    starts: impl IntoIterator<Item = (NodeId, f64)>,
+    starts: &[SearchEnd],
     max_seconds: f64,
     profile: &SpeedProfile,
 ) -> Vec<(NodeId, f64)> {
-    let n = graph.num_nodes();
-    let mut dist = vec![f64::INFINITY; n];
-    let mut visited = vec![false; n];
     let mut reachable = Vec::new();
-
-    let mut heap = BinaryHeap::new();
-    for (node, cost) in starts {
-        let node_idx = node.0 as usize;
-        if cost <= max_seconds && cost < dist[node_idx] {
-            dist[node_idx] = cost;
-            heap.push(IsoState { cost, node });
-        }
-    }
-
-    while let Some(IsoState { cost, node }) = heap.pop() {
-        let node_idx = node.0 as usize;
-
-        if visited[node_idx] {
-            continue;
-        }
-        visited[node_idx] = true;
-
-        if cost > max_seconds {
-            break;
-        }
-
-        reachable.push((node, cost));
-
-        for edge in graph.outgoing_edges(node) {
-            let weight = graph.edge_weight(edge, profile);
-            if weight == f64::INFINITY {
-                continue;
+    let mut is_reached = HashSet::new();
+    search(
+        graph,
+        starts,
+        profile,
+        |_| 0.0,
+        |node, _, seconds| {
+            if seconds <= max_seconds && is_reached.insert(node) {
+                reachable.push((node, seconds));
             }
-
-            let next = edge.to;
-            let next_idx = next.0 as usize;
-            let new_cost = cost + weight;
-
-            if new_cost <= max_seconds && new_cost < dist[next_idx] {
-                dist[next_idx] = new_cost;
-                heap.push(IsoState {
-                    cost: new_cost,
-                    node: next,
-                });
-            }
-        }
-    }
+            max_seconds.next_up()
+        },
+    );
     reachable
 }
 
@@ -116,10 +54,8 @@ pub fn isochrone(
     concavity: f64,
 ) -> IsochroneResult {
     let source = source.into();
-    let starts = search_starts(graph, &source, profile)
-        .into_iter()
-        .map(|start| (start.node, start.cost));
-    let reachable = nodes_within(graph, starts, max_seconds, profile);
+    let starts = search_starts(graph, &source, profile);
+    let reachable = nodes_within(graph, &starts, max_seconds, profile);
 
     let mut coords: Vec<Coord> = reachable
         .iter()

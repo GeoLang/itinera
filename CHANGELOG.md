@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- 2026-12-23: `itinera serve` takes `--trip-updates` and `--service-alerts` with GTFS-Realtime URLs,
+  read every 30 s. Trips and isochrones use the delays, cancellations and skipped stops, and a ride
+  in `GET /transit/plan` has `live` and `alerts`. The Docker image takes the URLs in
+  `GTFS_TRIP_UPDATES_URLS` and `GTFS_SERVICE_ALERTS_URLS`.
+- 2026-12-23: `GET /isochrone` and `itinera isochrone` obey turn restrictions.
+- 2026-12-23: `POST /match` matches a `walking` or `cycling` trace on the roads and paths open to that
+  profile, and `driving` on roads open to cars, or to trucks with `--profile truck`. The first
+  request with a profile takes longer. Points with no road nearby are left out of `matched_route` and
+  `total_distance_m`.
+- 2026-12-23: `no_entry` and `no_exit` restrictions with several `from` or `to` ways ban the turn for
+  each of them. Import again to get them.
+- 2026-12-23: a `transfers.txt` row for two platforms overrides a "not possible" row for their station.
+- 2026-12-23: trips after midnight on a feed's last service day are found.
+- 2026-12-23: every endpoint answers 400 for a latitude or longitude out of range. `POST
+  /delivery/optimize` could drop the connection.
+- 2026-12-23: `.osm` files with single-quoted attributes, such as those from JOSM, are imported, and
+  names no longer keep `&amp;`. Objects marked `action='delete'` are not imported. An import without
+  roads or with broken XML fails.
 - 2026-12-22: `GET /transit/plan` and `GET /transit/isochrone` take `wheelchair=true` for step-free
   trips. Only trips and stops marked accessible are used, and walks leave out steps, stairs and
   escalators. What a feed has no information for is left out and counted in

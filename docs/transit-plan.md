@@ -300,6 +300,8 @@ dependencies:
 | `src/raptor.rs` | `Search::fastest_rides` |
 | `src/ride_line.rs` | the part of a shape between two stops |
 | `src/journey.rs` | `Journey` and its legs |
+| `src/gtfs_realtime.rs` | the GTFS-Realtime messages |
+| `src/live.rs` | `LiveTimes`: updated times and alerts, matched to the timetable |
 | `src/network.rs` | `TransitNetwork`, with `load`, `feeds` and `plan`, which the server calls |
 
 `itinera-core` has a public `TravelTimeTargets` with `new(graph, points, profile)`
@@ -487,16 +489,32 @@ after the outer ring.
   priority over `delay`, `NO_DATA` ends a delay, `SKIPPED` bans boarding and
   alighting, and a cancelled trip is dropped. A late trip that is overtaken moves
   to another line, by the same rule as for the schedule.
-- Trip ids are kept in memory for this, 8 MB for Toronto.
-- Updates older than 5 minutes are dropped, and the schedule is used. A ride leg
-  gets `"live": true` when its trip has an update.
-- `ServiceAlerts` for a leg's route or stop are returned with it. Vehicle
-  positions are left out.
-- [`gtfs-realtime`](https://crates.io/crates/gtfs-realtime) 0.2.0, MIT and
-  Apache-2.0, 2025-07-21, has the message types on the current `prost` 0.14.
-  [`gtfs-rt`](https://crates.io/crates/gtfs-rt) 0.5.0 is from 2024-03-27. Neither is
-  updated often. If a needed field is missing, the types are generated from the
-  official `.proto` with `prost-build`.
+- An update without a `start_date`, as in Toronto, is for the run of the trip that is closest
+  to now. A trip with frequencies needs a `start_time`.
+- An update whose `stop_sequence` or `stop_id` is not in the timetable is left out, and so are
+  added, duplicated and replacement trips. A deleted trip is dropped like a cancelled one.
+- Stops behind a vehicle that is early get a time no later than its next stop. After `NO_DATA` the
+  schedule is used again, but no stop is before the one it follows.
+- The updates count for the dates they name, so a plan for another date with the same trips has
+  them too. The other cached dates are built again when they are asked for.
+- Trip ids are kept in memory for this, about 15 MB for Toronto. Applying its updates and building
+  the `DayTimetable` takes 30 ms.
+- Updates older than 5 minutes are dropped, and the schedule is used. The age counts from the
+  `timestamp` of the update, or of the message for a cancellation. A ride leg gets `"live": true`
+  when its trip has an update.
+- With several zips, a URL needs the name of its zip, `--trip-updates ttc.zip=https://...`, since
+  route and trip ids of two agencies can be the same.
+- A response is at most 32 MiB and 10 s. When a read fails, the last message is used until it is 5
+  minutes old, and the reason is logged once.
+- `ServiceAlerts` from the URLs given with `--service-alerts` are returned with a leg when they are
+  for its route, its trip, or the stop where it starts or ends. An alert for a whole agency is left
+  out: Toronto has one on a detour of route 501. Vehicle positions are left out.
+- The message types are declared in `src/gtfs_realtime.rs` with
+  [`prost`](https://crates.io/crates/prost) 0.14.6, only the fields that are used.
+  [`gtfs-realtime`](https://crates.io/crates/gtfs-realtime) 0.2.0, 2025-07-21, and `prost-build`
+  need the `protoc` program for every build, which the Docker image and the CI runners do not
+  have. [`gtfs-rt`](https://crates.io/crates/gtfs-rt) 0.5.0 is from 2024-03-27.
+- [`reqwest`](https://crates.io/crates/reqwest) 0.13 downloads them, as in the other GeoLang repos.
 
 ## ViewTopia
 
@@ -579,12 +597,14 @@ Phase 4:
 - [x] Footways and steps in the OSM import, the profiles and the graph format.
 - [x] `pathways.txt`, entrances and `stop_access`, without the step-free part.
 - [x] `wheelchair` in the API.
-- [ ] `wheelchair` in the panel and the tool.
+- [x] `wheelchair` in the panel.
+- [ ] `wheelchair` in the tool.
 
 Phase 5:
 
-- [ ] Trip updates applied to today's `DayTimetable`.
-- [ ] Alerts and live marks in the API and the panel.
+- [x] Trip updates applied to today's `DayTimetable`.
+- [x] Alerts and live marks in the API and the panel.
+- [ ] Live marks and alerts in the tool.
 
 ## Tests
 
@@ -744,11 +764,17 @@ Phase 4:
 
 Phase 5:
 
-- [ ] A 300 s delay at A on the 08:00 trip gives C at 08:25, the 08:32 trip and 08:42
+- [x] A 300 s delay at A on the 08:00 trip gives C at 08:25, the 08:32 trip and 08:42
       at E.
-- [ ] Cancelling the 08:00 trip leaves only route 3 at 08:50, since the 08:10 trip
+- [x] Cancelling the 08:00 trip leaves only route 3 at 08:50, since the 08:10 trip
       reaches D at 08:34 with the change.
-- [ ] A skipped C removes it as a place to get off. Updates 6 minutes old are ignored.
+- [x] A skipped C removes it as a place to get off. Updates 6 minutes old are ignored.
+- [x] An update that does not fit the timetable, or has a time over a day away, is left out.
+- [x] A live feed is requested once per interval, not per plan. A web page, a 500, a cut-off
+      message and one over 32 MiB leave the timetable in use.
+- [x] Toronto's feeds of 2026-12-23 10:52 were read once by hand. 1,710 of 1,724 trips in the bus and
+      streetcar feed and all 102 in the subway feed are in `trips.txt`. Of 384 live rides planned
+      from them, 381 arrive at a time that is in the feed for that stop.
 
 ## Open questions
 

@@ -47,6 +47,12 @@ enum Commands {
         /// Directory with GTFS zip files (optional, enables public transit)
         #[arg(long)]
         gtfs: Option<std::path::PathBuf>,
+        /// GTFS-Realtime trip updates, a URL, or ZIP=URL with several GTFS zips. Can be repeated
+        #[arg(long, requires = "gtfs")]
+        trip_updates: Vec<itinera_server::LiveFeed>,
+        /// GTFS-Realtime service alerts, given like --trip-updates
+        #[arg(long, requires = "gtfs")]
+        service_alerts: Vec<itinera_server::LiveFeed>,
         /// Routing profile: car, bicycle, pedestrian, truck
         #[arg(short, long, default_value = "car")]
         profile: String,
@@ -161,6 +167,8 @@ async fn run(command: Commands) -> Result<(), Box<dyn std::error::Error>> {
             graph: graph_path,
             ch: ch_path,
             gtfs,
+            trip_updates,
+            service_alerts,
             profile: profile_name,
         } => {
             itinera_server::init_tracing();
@@ -187,6 +195,11 @@ async fn run(command: Commands) -> Result<(), Box<dyn std::error::Error>> {
 
             if let Some(directory) = gtfs {
                 state = state.with_feeds_loading_from(&directory, Duration::from_mins(1))?;
+            }
+
+            let live_feeds = [trip_updates, service_alerts].concat();
+            if !live_feeds.is_empty() {
+                state = state.with_live_feeds(live_feeds, Duration::from_secs(30))?;
             }
 
             let app = itinera_server::router(state);

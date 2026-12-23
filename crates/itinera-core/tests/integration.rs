@@ -581,6 +581,22 @@ fn test_dijkstra_and_astar_avoid_banned_left_turn() {
 }
 
 #[test]
+fn an_isochrone_reaches_a_street_behind_a_banned_turn_only_by_the_way_around() {
+    let graph = banned_left_junction();
+    let profile = SpeedProfile::car();
+    let around = dijkstra(&graph, NodeId(0), NodeId(2), &profile).unwrap();
+    let within = |max_seconds: f64| {
+        isochrone(&graph, NodeId(0), max_seconds, &profile, DEFAULT_CONCAVITY).nodes
+    };
+    let reached = |nodes: &[(NodeId, f64)]| -> Vec<u32> { nodes.iter().map(|n| n.0.0).collect() };
+
+    assert_eq!(reached(&within(around.duration_s - 1.0)), [0, 1, 3]);
+    let all = within(around.duration_s);
+    assert_eq!(reached(&all), [0, 1, 3, 2]);
+    assert_eq!(all[3].1, around.duration_s);
+}
+
+#[test]
 fn test_ch_route_uses_edge_lengths() {
     let g = linear_5();
     let profile = SpeedProfile::car();

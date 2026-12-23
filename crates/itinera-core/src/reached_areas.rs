@@ -6,7 +6,7 @@ use geo::{Buffer, ConcaveHull, MapCoords, MultiPolygon, Orient, Polygon, unary_u
 use itinera_graph::{Coord, EARTH_RADIUS_M, Graph, NodeId, RoadPoint, SpeedProfile};
 
 use crate::isochrone::{DEFAULT_CONCAVITY, nodes_within};
-use crate::search_end::search_starts;
+use crate::search_end::{SearchEnd, search_starts};
 
 const AREA_MARGIN_M: f64 = 50.0;
 
@@ -33,27 +33,20 @@ pub fn reached_areas(graph: &Graph, starts: &[TimedStart], profile: &SpeedProfil
         .map(|start| start.seconds_left)
         .fold(0.0, f64::max);
     // a start with less time left begins the search later, so that all of it ends at one limit
-    let first_junctions: Vec<(usize, NodeId, f64)> = starts
+    let (start_indices, first_junctions): (Vec<usize>, Vec<SearchEnd>) = starts
         .iter()
         .enumerate()
         .flat_map(|(start_index, start)| {
             search_starts(graph, &start.road_point, profile)
                 .into_iter()
                 .map(move |end| {
-                    let reached_s = longest_s - start.seconds_left + end.cost;
-                    (start_index, end.node, reached_s)
+                    let cost = longest_s - start.seconds_left + end.cost;
+                    (start_index, SearchEnd { cost, ..end })
                 })
         })
-        .filter(|&(_, _, reached_s)| reached_s <= longest_s)
-        .collect();
-    let nodes = nodes_within(
-        graph,
-        first_junctions
-            .iter()
-            .map(|&(_, node, reached_s)| (node, reached_s)),
-        longest_s,
-        profile,
-    );
+        .filter(|(_, end)| end.cost <= longest_s)
+        .unzip();
+    let nodes = nodes_within(graph, &first_junctions, longest_s, profile);
 
     let index_of_node: HashMap<NodeId, usize> = nodes
         .iter()
@@ -68,8 +61,8 @@ pub fn reached_areas(graph: &Graph, starts: &[TimedStart], profile: &SpeedProfil
             }
         }
     }
-    for (start_index, node, _) in first_junctions {
-        parts.join(nodes.len() + start_index, index_of_node[&node]);
+    for (start_index, end) in start_indices.into_iter().zip(&first_junctions) {
+        parts.join(nodes.len() + start_index, index_of_node[&end.node]);
     }
 
     let mut points_in_part: BTreeMap<usize, Vec<Coord>> = BTreeMap::new();

@@ -18,10 +18,10 @@ use itinera_core::{
     network_analysis, vrp,
 };
 use itinera_graph::{Coord, Graph, RoadPoint, SpeedProfile};
-use itinera_match::{GpsPoint, MapMatchRequest, MapMatchResult, MatchProfile, match_trace};
+use itinera_match::{GpsPoint, MapMatchRequest, MapMatchResult, match_trace};
 
 use crate::metrics;
-use crate::state::AppState;
+use crate::state::{AppState, MatchNetwork, MatchNetworks};
 use crate::transit::{transit_feeds, transit_isochrone, transit_plan};
 
 /// Build the HTTP router.
@@ -222,7 +222,7 @@ async fn nearest_handler(
     Query(params): Query<NearestQuery>,
 ) -> Result<Json<NearestResponse>, (StatusCode, Json<ErrorResponse>)> {
     ::metrics::counter!("itinera_nearest_requests").increment(1);
-    let coord = Coord::new(params.lat, params.lon);
+    let coord = checked_coord("point", params.lat, params.lon).map_err(bad_request)?;
     let node_id = state
         .graph
         .nearest_node(coord)
@@ -244,7 +244,7 @@ async fn isochrone_handler(
     Query(params): Query<IsochroneQuery>,
 ) -> Result<Json<IsochroneResponse>, (StatusCode, Json<ErrorResponse>)> {
     ::metrics::counter!("itinera_isochrone_requests").increment(1);
-    let coord = Coord::new(params.lat, params.lon);
+    let coord = checked_coord("origin", params.lat, params.lon).map_err(bad_request)?;
     let profile = resolve_profile(params.profile.as_deref(), &state.profile)?;
     let concavity = params.concavity.unwrap_or(DEFAULT_CONCAVITY);
     if concavity < 0.0 || concavity.is_nan() {
@@ -328,6 +328,20 @@ pub(crate) fn parse_coord(s: &str) -> Result<Coord, String> {
         .trim()
         .parse::<f64>()
         .map_err(|e| format!("invalid longitude: {e}"))?;
+    checked_coord(&format!("'{s}'"), lat, lon)
+}
+
+pub(crate) fn checked_coord(label: &str, lat: f64, lon: f64) -> Result<Coord, String> {
+    if !(-90.0..=90.0).contains(&lat) {
+        return Err(format!(
+            "the latitude of {label} is {lat:?}, expected -90 to 90"
+        ));
+    }
+    if !(-180.0..=180.0).contains(&lon) {
+        return Err(format!(
+            "the longitude of {label} is {lon:?}, expected -180 to 180"
+        ));
+    }
     Ok(Coord::new(lat, lon))
 }
 
@@ -381,7 +395,7 @@ async fn match_handler(
     Json(req): Json<MatchRequest>,
 ) -> Result<Json<MapMatchResult>, (StatusCode, Json<ErrorResponse>)> {
     ::metrics::counter!("itinera_match_requests").increment(1);
-    let profile = resolve_match_profile(req.profile.as_deref())?;
+    let network = resolve_match_network(req.profile.as_deref(), &state.match_networks)?;
     let search_radius_m = resolve_search_radius(req.search_radius_m)?;
 
     if req.trace.is_empty() {
@@ -392,6 +406,11 @@ async fn match_handler(
             "trace has {} points, max {MAX_MATCH_TRACE_POINTS}",
             req.trace.len()
         )));
+    }
+
+    for (index, point) in req.trace.iter().enumerate() {
+        checked_coord(&format!("trace point {index}"), point.lat, point.lon)
+            .map_err(bad_request)?;
     }
 
     let request = MapMatchRequest {
@@ -407,23 +426,24 @@ async fn match_handler(
                 bearing_deg: p.bearing_deg,
             })
             .collect(),
-        profile,
         search_radius_m,
     };
 
+    let graph = state.graph.clone();
     let matched = run_with_permit(&state.routing_permits, move || {
-        match_trace(&request, &state.road_network)
+        match_trace(&request, network.roads(&graph))
     });
     Ok(Json(matched.await))
 }
 
-fn resolve_match_profile(
+fn resolve_match_network(
     name: Option<&str>,
-) -> Result<MatchProfile, (StatusCode, Json<ErrorResponse>)> {
+    networks: &MatchNetworks,
+) -> Result<Arc<MatchNetwork>, (StatusCode, Json<ErrorResponse>)> {
     match name {
-        None | Some("driving") => Ok(MatchProfile::Driving),
-        Some("walking") => Ok(MatchProfile::Walking),
-        Some("cycling") => Ok(MatchProfile::Cycling),
+        None | Some("driving") => Ok(networks.driving.clone()),
+        Some("walking") => Ok(networks.walking.clone()),
+        Some("cycling") => Ok(networks.cycling.clone()),
         Some(name) => Err(bad_request(format!(
             "unknown profile '{name}'; valid options: driving, walking, cycling"
         ))),
@@ -492,6 +512,11 @@ async fn delivery_optimize(
     }
     if req.stops.len() > 500 {
         return Err(bad_request("max 500 stops supported".into()));
+    }
+
+    checked_coord("the depot", req.depot.lat, req.depot.lng).map_err(bad_request)?;
+    for stop in &req.stops {
+        checked_coord(&format!("stop '{}'", stop.id), stop.lat, stop.lng).map_err(bad_request)?;
     }
 
     let depot = vrp::Stop {
@@ -823,8 +848,8 @@ fn snap_points(
     points
         .iter()
         .map(|p| {
-            graph
-                .snap_within_coverage(label, Coord::new(p.lat, p.lon), profile)
+            checked_coord(label, p.lat, p.lon)
+                .and_then(|coord| graph.snap_within_coverage(label, coord, profile))
                 .map_err(bad_request)
         })
         .collect()

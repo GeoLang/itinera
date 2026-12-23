@@ -1,4 +1,5 @@
 mod fixture;
+mod live;
 
 use fixture::{FeedText, at, straight_road};
 use geo::{Area, Contains, LineString, Point, Polygon};
@@ -357,6 +358,32 @@ fn a_date_outside_the_feed_is_refused_with_its_dates() {
 }
 
 #[test]
+fn trips_after_midnight_run_out_the_morning_after_the_last_service_day() {
+    let mut feed = feed_without_trips();
+    feed.set(
+        "calendar_dates.txt",
+        "service_id,date,exception_type\nweekdays,20270102,1",
+    );
+    feed.add_trip("1", &[("A", "24:30:00"), ("C", "24:50:00")]);
+    let network = load(&[&feed]).unwrap();
+
+    let night_bus = "2027-01-03T00:30:00-05:00";
+    let departing = plan(&network, 0.0, 10_000.0, "2027-01-03T00:20");
+    assert_eq!(full_time(&departing), night_bus);
+    let arriving = plan_arrival(&network, 0.0, 10_000.0, "2027-01-03T00:50").unwrap();
+    assert_eq!(full_time(&arriving), night_bus);
+    let reached = isochrone(&feed, 0.0, "2027-01-03T00:20", 2_400, DEFAULT_MAX_WALK_S);
+    assert_eq!(reached.stops_reached_by_vehicle, 1);
+
+    for after_the_last_trip in ["2027-01-03T00:51", "2027-01-04T00:30"] {
+        assert!(matches!(
+            plan_within(&network, 0.0, 10_000.0, after_the_last_trip, 900),
+            Err(TransitError::OutsideServiceDates { .. })
+        ));
+    }
+}
+
+#[test]
 fn an_empty_time_is_filled_by_distance() {
     let mut feed = feed_without_trips();
     feed.set_stops(&[("A", 0.0), ("M", 1_000.0), ("C", 3_000.0)]);
@@ -552,6 +579,25 @@ fn a_transfer_between_platforms_replaces_one_for_their_station() {
     let network = load(&[&feed]).unwrap();
     let journeys = plan(&network, 0.0, 15_000.0, "2026-12-22T07:55");
     assert_eq!(summary(&journeys)[0], "08:00:00 to 08:42:00, 2 rides");
+}
+
+#[test]
+fn a_transfer_between_platforms_allows_a_change_their_station_forbids() {
+    let first_journey = |transfers: &str| {
+        let mut feed = feed_with_platforms_of_one_station(10_100.0);
+        feed.set(
+            "transfers.txt",
+            &format!("from_stop_id,to_stop_id,transfer_type,min_transfer_time\n{transfers}"),
+        );
+        let network = load(&[&feed]).unwrap();
+        summary(&plan(&network, 0.0, 15_000.0, "2026-12-22T07:55"))[0].clone()
+    };
+
+    assert_eq!(first_journey("S,S,3,"), "08:05:00 to 08:50:00, 1 rides");
+    // C at 08:20, 120 s of walking and 60 s for the change
+    let change_at_c = "08:00:00 to 08:33:00, 2 rides";
+    assert_eq!(first_journey("S,S,3,\nC,D,2,120"), change_at_c);
+    assert_eq!(first_journey("C,D,0,\nS,S,3,"), change_at_c);
 }
 
 fn load_error(feeds: &[&FeedText]) -> String {

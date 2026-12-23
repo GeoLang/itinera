@@ -4,6 +4,7 @@ use itinera_core::RouteStep;
 use itinera_graph::{Coord, Graph};
 use jiff::{ToSpan, ZonedDateTime};
 
+use crate::live::{LiveTimes, RiddenPart, ServiceAlert};
 use crate::raptor::{FastestRides, Ride, Search};
 use crate::ride_line::ride_line;
 use crate::stop_walks::{ChangeWay, Place, StopWalk, StopWalks};
@@ -50,6 +51,8 @@ pub struct RideLeg {
     pub route: Arc<Route>,
     pub headsign: Option<Arc<str>>,
     pub headway_s: Option<u32>,
+    pub is_live: bool,
+    pub alerts: Vec<Arc<ServiceAlert>>,
     pub stops_between: Vec<PassedStop>,
     pub geometry: Vec<Coord>,
 }
@@ -94,6 +97,7 @@ impl Journey {
 
 pub(crate) struct JourneyBuilder<'request> {
     pub timetable: &'request Timetable,
+    pub live: &'request LiveTimes,
     pub walks: &'request StopWalks,
     pub search: Search<'request>,
     pub graph: &'request Graph,
@@ -188,7 +192,7 @@ impl JourneyBuilder<'_> {
 
     fn pattern_stops(&self, ride: Ride) -> &[PatternStop] {
         let line = &self.search.day.lines[ride.line];
-        &self.search.patterns[line.pattern as usize].stops
+        &self.search.day.patterns[line.pattern as usize].stops
     }
 
     fn stop_time(&self, ride: Ride, position: usize) -> StopTime {
@@ -304,18 +308,31 @@ impl JourneyBuilder<'_> {
 
     fn ride_leg(&self, ride: Ride) -> RideLeg {
         let timetable = self.timetable;
-        let trip = self.search.day.trip(timetable, ride.line, ride.trip);
-        let pattern = &timetable.patterns[trip.pattern as usize];
+        let day = self.search.day;
+        let trip_in_line = day.trip(ride.line, ride.trip);
+        let trip = &timetable.trips[trip_in_line.trip as usize];
+        let pattern = &day.patterns[day.lines[ride.line].pattern as usize];
         let (board, alight) = (&pattern.stops[ride.board], &pattern.stops[ride.alight]);
+        let departure = self.time(self.stop_time(ride, ride.board).departure_s);
+        let arrival = self.time(self.stop_time(ride, ride.alight).arrival_s);
+        let alerts = self.live.alerts_for(&RiddenPart {
+            route: pattern.route,
+            trip: trip_in_line.trip,
+            board: board.stop,
+            alight: alight.stop,
+            departure: departure.timestamp(),
+            arrival: arrival.timestamp(),
+        });
         let stops_between = (ride.board + 1..ride.alight)
+            .filter(|&position| !pattern.stops[position].is_skipped)
             .map(|position| PassedStop {
                 place: self.named_place(pattern.stops[position].stop),
                 arrival: self.time(self.stop_time(ride, position).arrival_s),
             })
             .collect();
         RideLeg {
-            departure: self.time(self.stop_time(ride, ride.board).departure_s),
-            arrival: self.time(self.stop_time(ride, ride.alight).arrival_s),
+            departure,
+            arrival,
             from: self.named_place(board.stop),
             to: self.named_place(alight.stop),
             pickup_type: board.pickup_type,
@@ -323,6 +340,8 @@ impl JourneyBuilder<'_> {
             route: timetable.routes[pattern.route as usize].clone(),
             headsign: trip.headsign.clone(),
             headway_s: trip.headway_s,
+            is_live: trip_in_line.is_live,
+            alerts,
             stops_between,
             geometry: ride_line(timetable, pattern, ride.board, ride.alight),
         }

@@ -4,14 +4,17 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::Json;
 use itinera_graph::Coord;
+use itinera_transit::gtfs_realtime::Translation;
 use itinera_transit::{
     DEFAULT_MAX_WALK_S, Feed, Journey, LeftOutForWheelchair, Leg, NamedPlace, RideLeg,
-    TransitError, TransitIsochroneRequest, TransitNetwork, Traveller, TripRequest, TripTime,
-    WalkLeg, local_time_with_offset, parse_local_time,
+    ServiceAlert, TransitError, TransitIsochroneRequest, TransitNetwork, Traveller, TripRequest,
+    TripTime, WalkLeg, local_time_with_offset, parse_local_time,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::handlers::{ErrorResponse, StepResponse, bad_request, parse_coord, run_with_permit};
+use crate::handlers::{
+    ErrorResponse, StepResponse, bad_request, checked_coord, parse_coord, run_with_permit,
+};
 use crate::state::AppState;
 
 type Failure = (StatusCode, Json<ErrorResponse>);
@@ -139,11 +142,26 @@ enum LegResponse {
         route: RouteResponse,
         headsign: Option<String>,
         headway_s: Option<u32>,
+        live: bool,
+        alerts: Vec<AlertResponse>,
         from: BoardingResponse,
         to: AlightingResponse,
         stops_between: Vec<PassedStopResponse>,
         geometry: Vec<[f64; 2]>,
     },
+}
+
+#[derive(Debug, Serialize)]
+struct AlertResponse {
+    header: Vec<TranslationResponse>,
+    description: Vec<TranslationResponse>,
+    url: Vec<TranslationResponse>,
+}
+
+#[derive(Debug, Serialize)]
+struct TranslationResponse {
+    language: Option<String>,
+    text: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -240,7 +258,7 @@ pub(crate) async fn transit_isochrone(
     ::metrics::counter!("itinera_transit_isochrone_requests").increment(1);
     let network = loaded_network(&state)?;
     let request = TransitIsochroneRequest {
-        from: Coord::new(params.lat, params.lon),
+        from: checked_coord("origin", params.lat, params.lon).map_err(bad_request)?,
         departure: parse_local_time(&params.departure).map_err(bad_request)?,
         max_seconds: params.max_seconds,
         max_walk_s: params.max_walk_s.unwrap_or(DEFAULT_MAX_WALK_S),
@@ -408,6 +426,8 @@ impl From<&RideLeg> for LegResponse {
             },
             headsign: ride.headsign.as_deref().map(str::to_string),
             headway_s: ride.headway_s,
+            live: ride.is_live,
+            alerts: ride.alerts.iter().map(|alert| (&**alert).into()).collect(),
             from: BoardingResponse {
                 place: (&ride.from).into(),
                 pickup_type: ride.pickup_type,
@@ -425,6 +445,23 @@ impl From<&RideLeg> for LegResponse {
                 })
                 .collect(),
             geometry: positions(&ride.geometry),
+        }
+    }
+}
+
+impl From<&ServiceAlert> for AlertResponse {
+    fn from(alert: &ServiceAlert) -> Self {
+        let translations = |translations: &[Translation]| {
+            let response = |translation: &Translation| TranslationResponse {
+                language: translation.language.clone(),
+                text: translation.text.clone(),
+            };
+            translations.iter().map(response).collect()
+        };
+        Self {
+            header: translations(&alert.header),
+            description: translations(&alert.description),
+            url: translations(&alert.url),
         }
     }
 }

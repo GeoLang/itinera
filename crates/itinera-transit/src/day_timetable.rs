@@ -1,16 +1,21 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use jiff::civil::{Date, DateTime};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 
-use crate::timetable::{StopPattern, StopTime, Timetable, Trip};
+use crate::live::{LiveTimes, LiveTrip};
+use crate::timetable::{StopPattern, StopTime, Timetable};
 use crate::traveller::Traveller;
 
 pub(crate) const SECONDS_PER_DAY: i32 = 86_400;
 
 pub(crate) struct DayTimetable {
     pub start: Timestamp,
+    pub patterns: Vec<Arc<StopPattern>>,
     pub lines: Vec<Line>,
-    trips: Vec<u32>,
+    trips: Vec<TripInLine>,
     stop_times: Vec<StopTime>,
     first_line_at_stop: Vec<u32>,
     lines_at_stop: Vec<LineAtStop>,
@@ -31,9 +36,25 @@ pub(crate) struct LineAtStop {
     pub position: usize,
 }
 
-struct TripOnDay {
-    trip: u32,
+#[derive(Clone, Copy)]
+pub(crate) struct TripInLine {
+    pub trip: u32,
+    pub is_live: bool,
+}
+
+struct TripOnDay<'times> {
+    trip: TripInLine,
+    stop_times: &'times [StopTime],
     shift_s: i32,
+}
+
+impl TripOnDay<'_> {
+    fn shifted_stop_times(&self) -> impl Iterator<Item = StopTime> {
+        self.stop_times.iter().map(|time| StopTime {
+            arrival_s: time.arrival_s + self.shift_s,
+            departure_s: time.departure_s + self.shift_s,
+        })
+    }
 }
 
 pub(crate) fn timestamp(time_zone: &TimeZone, local_time: DateTime) -> Timestamp {
@@ -43,13 +64,23 @@ pub(crate) fn timestamp(time_zone: &TimeZone, local_time: DateTime) -> Timestamp
         .expect("service dates are far from the first and last year of jiff")
 }
 
+pub(crate) fn service_start(time_zone: &TimeZone, service_date: Date) -> Timestamp {
+    // gtfs times count from 12 hours before noon, which is not midnight when clocks change
+    timestamp(time_zone, service_date.at(12, 0, 0, 0)) - 12.hours()
+}
+
 pub(crate) fn seconds_between(start: Timestamp, end: Timestamp) -> i32 {
     i32::try_from(end.as_second() - start.as_second())
         .expect("callers pass times a few days or feed service dates apart")
 }
 
 impl DayTimetable {
-    pub fn build(timetable: &Timetable, date: Date, traveller: Traveller) -> Self {
+    pub fn build(
+        timetable: &Timetable,
+        date: Date,
+        traveller: Traveller,
+        live: &LiveTimes,
+    ) -> Self {
         let start = timestamp(&timetable.time_zone, date.at(0, 0, 0, 0));
         let midnight_s = |days: i64| {
             let midnight = date.saturating_add(days.days()).at(0, 0, 0, 0);
@@ -57,16 +88,14 @@ impl DayTimetable {
         };
         let last_departure_s = midnight_s(2).max(midnight_s(1) + SECONDS_PER_DAY);
 
+        let mut patterns = timetable.patterns.clone();
+        let mut patterns_with_skipped_stops: HashMap<(u32, &[usize]), usize> = HashMap::new();
         let mut trips_by_pattern: Vec<Vec<TripOnDay>> = Vec::new();
-        trips_by_pattern.resize_with(timetable.patterns.len(), Vec::new);
-        let days_still_running = i64::from(timetable.latest_time_s / SECONDS_PER_DAY) + 1;
-        for days in -days_still_running..=2 {
+        trips_by_pattern.resize_with(patterns.len(), Vec::new);
+        for days in -timetable.days_still_running()..=2 {
             let service_date = date.saturating_add(days.days());
-            // gtfs times count from 12 hours before noon, which is not midnight when clocks change
-            let service_start_s = seconds_between(
-                start,
-                timestamp(&timetable.time_zone, service_date.at(12, 0, 0, 0)),
-            ) - SECONDS_PER_DAY / 2;
+            let service_start_s =
+                seconds_between(start, service_start(&timetable.time_zone, service_date));
             let runs: Vec<bool> = timetable
                 .services
                 .iter()
@@ -76,21 +105,54 @@ impl DayTimetable {
                 if !runs[trip.service as usize] || !traveller.can_use(trip.wheelchair_access) {
                     continue;
                 }
-                let shift_s = service_start_s + trip.shift_s;
-                let stop_times = timetable.trip_stop_times(trip);
+                let live_trip = live.trips.get(&(trip_index, service_date));
+                let (stop_times, skipped_stops, shift_s) = match live_trip {
+                    Some(LiveTrip::Cancelled) => continue,
+                    Some(LiveTrip::Running {
+                        stop_times,
+                        skipped_stops,
+                    }) => (
+                        stop_times.as_slice(),
+                        skipped_stops.as_slice(),
+                        service_start_s,
+                    ),
+                    None => (
+                        timetable.trip_stop_times(trip),
+                        [].as_slice(),
+                        service_start_s + trip.shift_s,
+                    ),
+                };
                 let first_departure_s = stop_times[0].departure_s + shift_s;
                 let last_arrival_s = stop_times[stop_times.len() - 1].arrival_s + shift_s;
-                if last_arrival_s >= 0 && first_departure_s <= last_departure_s {
-                    trips_by_pattern[trip.pattern as usize].push(TripOnDay {
-                        trip: trip_index,
-                        shift_s,
-                    });
+                if last_arrival_s < 0 || first_departure_s > last_departure_s {
+                    continue;
                 }
+                let pattern = if skipped_stops.is_empty() {
+                    trip.pattern as usize
+                } else {
+                    *patterns_with_skipped_stops
+                        .entry((trip.pattern, skipped_stops))
+                        .or_insert_with(|| {
+                            let scheduled = &timetable.patterns[trip.pattern as usize];
+                            patterns.push(Arc::new(scheduled.with_skipped(skipped_stops)));
+                            trips_by_pattern.push(Vec::new());
+                            patterns.len() - 1
+                        })
+                };
+                trips_by_pattern[pattern].push(TripOnDay {
+                    trip: TripInLine {
+                        trip: trip_index,
+                        is_live: live_trip.is_some(),
+                    },
+                    stop_times,
+                    shift_s,
+                });
             }
         }
 
         let mut day = Self {
             start,
+            patterns,
             lines: Vec::new(),
             trips: Vec::new(),
             stop_times: Vec::new(),
@@ -98,17 +160,22 @@ impl DayTimetable {
             lines_at_stop: Vec::new(),
         };
         for (pattern, trips) in (0..).zip(trips_by_pattern) {
-            for line in lines_without_overtaking(timetable, trips) {
-                day.add_line(timetable, pattern, &line);
+            for line in lines_without_overtaking(trips) {
+                day.add_line(pattern, &line);
             }
         }
-        day.index_lines_at_stops(&timetable.patterns, timetable.stops.len());
+        day.index_lines_at_stops(timetable.stops.len());
         day
     }
 
-    pub fn mirrored(&self, mirrored_patterns: &[StopPattern]) -> Self {
+    pub fn mirrored(&self) -> Self {
         let mut mirrored = Self {
             start: self.start,
+            patterns: self
+                .patterns
+                .iter()
+                .map(|pattern| Arc::new(pattern.mirrored()))
+                .collect(),
             lines: self.lines.clone(),
             trips: Vec::with_capacity(self.trips.len()),
             stop_times: Vec::with_capacity(self.stop_times.len()),
@@ -126,7 +193,7 @@ impl DayTimetable {
             });
             mirrored.stop_times.extend(negated);
         }
-        mirrored.index_lines_at_stops(mirrored_patterns, self.stop_count());
+        mirrored.index_lines_at_stops(self.stop_count());
         mirrored
     }
 
@@ -134,24 +201,24 @@ impl DayTimetable {
         self.first_line_at_stop.len() - 1
     }
 
-    fn add_line(&mut self, timetable: &Timetable, pattern: u32, trips: &[TripOnDay]) {
+    fn add_line(&mut self, pattern: u32, trips: &[TripOnDay]) {
         self.lines.push(Line {
             pattern,
-            stop_count: timetable.patterns[pattern as usize].stops.len(),
+            stop_count: self.patterns[pattern as usize].stops.len(),
             trip_count: trips.len(),
             first_trip: self.trips.len(),
             first_stop_time: self.stop_times.len(),
         });
         for trip in trips {
             self.trips.push(trip.trip);
-            self.stop_times.extend(shifted_stop_times(timetable, trip));
+            self.stop_times.extend(trip.shifted_stop_times());
         }
     }
 
-    fn index_lines_at_stops(&mut self, patterns: &[StopPattern], stop_count: usize) {
+    fn index_lines_at_stops(&mut self, stop_count: usize) {
         let mut lines_at: Vec<Vec<LineAtStop>> = vec![Vec::new(); stop_count];
         for (line_index, line) in self.lines.iter().enumerate() {
-            let pattern = &patterns[line.pattern as usize];
+            let pattern = &self.patterns[line.pattern as usize];
             for (position, pattern_stop) in pattern.stops.iter().enumerate() {
                 lines_at[pattern_stop.stop as usize].push(LineAtStop {
                     line: line_index,
@@ -178,13 +245,8 @@ impl DayTimetable {
         self.stop_times[line.first_stop_time + trip * line.stop_count + position]
     }
 
-    pub fn trip<'timetable>(
-        &self,
-        timetable: &'timetable Timetable,
-        line: usize,
-        trip: usize,
-    ) -> &'timetable Trip {
-        &timetable.trips[self.trips[self.lines[line].first_trip + trip] as usize]
+    pub fn trip(&self, line: usize, trip: usize) -> TripInLine {
+        self.trips[self.lines[line].first_trip + trip]
     }
 
     pub fn first_trip_leaving(&self, line: usize, position: usize, ready_s: i32) -> Option<usize> {
@@ -201,26 +263,9 @@ impl DayTimetable {
     }
 }
 
-fn shifted_stop_times<'timetable>(
-    timetable: &'timetable Timetable,
-    trip: &TripOnDay,
-) -> impl Iterator<Item = StopTime> + use<'timetable> {
-    let shift_s = trip.shift_s;
-    timetable
-        .trip_stop_times(&timetable.trips[trip.trip as usize])
-        .iter()
-        .map(move |time| StopTime {
-            arrival_s: time.arrival_s + shift_s,
-            departure_s: time.departure_s + shift_s,
-        })
-}
-
-fn lines_without_overtaking(
-    timetable: &Timetable,
-    mut trips: Vec<TripOnDay>,
-) -> Vec<Vec<TripOnDay>> {
+fn lines_without_overtaking(mut trips: Vec<TripOnDay>) -> Vec<Vec<TripOnDay>> {
     trips.sort_by_cached_key(|trip| {
-        shifted_stop_times(timetable, trip)
+        trip.shifted_stop_times()
             .next()
             .map(|time| (time.departure_s, time.arrival_s))
     });
@@ -228,8 +273,9 @@ fn lines_without_overtaking(
     for trip in trips {
         let never_overtakes = |line: &&mut Vec<TripOnDay>| {
             line.last().is_some_and(|earlier| {
-                shifted_stop_times(timetable, earlier)
-                    .zip(shifted_stop_times(timetable, &trip))
+                earlier
+                    .shifted_stop_times()
+                    .zip(trip.shifted_stop_times())
                     .all(|(earlier, later)| {
                         earlier.arrival_s <= later.arrival_s
                             && earlier.departure_s <= later.departure_s

@@ -10,6 +10,7 @@ authors.workspace = true
 [dependencies]
 itinera-core = { workspace = true }
 itinera-graph = { workspace = true }
+prost = { workspace = true }
 thiserror = { workspace = true }
 csv = "1.4"
 jiff = { version = "1.1.1", default-features = false, features = ["std", "tzdb-bundle-always"] }

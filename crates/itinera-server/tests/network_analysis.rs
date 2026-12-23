@@ -340,6 +340,60 @@ async fn closest_facility_counts_unreachable_demand() {
 }
 
 #[tokio::test]
+async fn every_endpoint_refuses_a_coordinate_that_is_not_on_earth() {
+    for (lat, lon, value) in [
+        (1e308, 2.0, "latitude"),
+        (-90.001, 2.0, "latitude"),
+        (48.0, 180.001, "longitude"),
+    ] {
+        let on_road = point(48.0, 2.0);
+        let not_on_earth = point(lat, lon);
+        let stop = |lat: f64, lon: f64| json!({ "id": "a", "lat": lat, "lng": lon });
+        for (path, body) in [
+            ("/match", json!({ "trace": [on_road, not_on_earth] })),
+            (
+                "/delivery/optimize",
+                json!({ "depot": stop(lat, lon), "stops": [stop(48.0, 2.0)] }),
+            ),
+            (
+                "/delivery/optimize",
+                json!({
+                    "depot": stop(48.0, 2.0),
+                    "stops": [stop(lat, lon), stop(-lat, lon)],
+                }),
+            ),
+            (
+                "/network/od-matrix",
+                json!({ "origins": [on_road], "destinations": [not_on_earth] }),
+            ),
+            (
+                "/network/closest-facility",
+                json!({ "demand_points": [not_on_earth], "facilities": [on_road] }),
+            ),
+        ] {
+            let (status, answer) = post_json(diamond(), path, body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+            let error = answer["error"].as_str().unwrap();
+            assert!(error.contains(value), "{path}: {error}");
+        }
+    }
+
+    for lat in ["1e308", "NaN", "inf"] {
+        for uri in [
+            format!("/nearest?lat={lat}&lon=2.0"),
+            format!("/isochrone?lat={lat}&lon=2.0&max_seconds=60"),
+            format!("/route?from={lat},2.0&to=48.0,2.0"),
+        ] {
+            let request = Request::builder().uri(&uri).body(Body::empty()).unwrap();
+            let (status, answer) = send(diamond(), request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
+            let error = answer["error"].as_str().unwrap();
+            assert!(error.contains("latitude"), "{uri}: {error}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn betweenness_ranks_the_shared_intermediate_node() {
     let (status, body) = post_json(
         diamond(),

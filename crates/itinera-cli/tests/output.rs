@@ -56,6 +56,28 @@ fn isochrone_prints_only_geojson_to_stdout() {
 }
 
 #[test]
+fn an_import_without_roads_fails_and_writes_no_graph() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("empty.osm");
+    let graph_path = directory.path().join("graph.bin");
+    std::fs::write(&input, "<osm version='0.6'></osm>").unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_itinera"))
+        .arg("import")
+        .arg("--input")
+        .arg(&input)
+        .arg("--output")
+        .arg(&graph_path)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1));
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("no roads"), "{error}");
+    assert!(!graph_path.exists());
+}
+
+#[test]
 fn a_graph_in_an_old_format_is_refused_with_the_rebuild_command() {
     let output = isochrone(b"a graph from before the current format");
 

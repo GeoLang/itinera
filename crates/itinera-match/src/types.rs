@@ -16,16 +16,7 @@ pub struct GpsPoint {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MapMatchRequest {
     pub trace: Vec<GpsPoint>,
-    pub profile: MatchProfile,
     pub search_radius_m: f64,
-}
-
-/// Matching profile.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub enum MatchProfile {
-    Driving,
-    Walking,
-    Cycling,
 }
 
 /// Map matching result.

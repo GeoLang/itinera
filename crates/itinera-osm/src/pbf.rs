@@ -1,11 +1,11 @@
 use std::path::Path;
 
-use osmpbf::{BlobDecode, BlobReader, Element, ElementReader, HeaderBBox};
+use osmpbf::{BlobDecode, BlobReader, Element, ElementReader, HeaderBBox, RelMemberType};
 
 use itinera_graph::{BoundingBox, Coord, Graph};
 
 use crate::error::OsmError;
-use crate::parser::{ImportStats, OsmImporter, OsmRestriction, OsmWay};
+use crate::parser::{ImportStats, OsmImporter, OsmRelation, OsmWay};
 use crate::tags::{highway_to_road_class, signal_or_stop_sign};
 
 impl OsmImporter {
@@ -65,49 +65,19 @@ pub fn parse_pbf(path: &Path) -> Result<(Graph, ImportStats), OsmError> {
                 }
             }
             Element::Relation(rel) => {
-                let tags: Vec<(String, String)> = rel
-                    .tags()
-                    .map(|(k, v)| (k.to_string(), v.to_string()))
-                    .collect();
-
-                let is_restriction = tags.iter().any(|(k, v)| k == "type" && v == "restriction");
-
-                if is_restriction {
-                    let restriction_type = tags
-                        .iter()
-                        .find(|(k, _)| k == "restriction")
-                        .map(|(_, v)| v.clone())
-                        .unwrap_or_default();
-                    let except = tags
-                        .iter()
-                        .find(|(k, _)| k == "except")
-                        .map(|(_, v)| v.clone());
-
-                    let mut from_way = 0i64;
-                    let mut to_way = 0i64;
-                    let mut via_node = 0i64;
-
-                    for member in rel.members() {
-                        let role = member.role().unwrap_or("");
-                        let mtype = member.member_type;
-                        match (mtype, role) {
-                            (osmpbf::RelMemberType::Way, "from") => from_way = member.member_id,
-                            (osmpbf::RelMemberType::Way, "to") => to_way = member.member_id,
-                            (osmpbf::RelMemberType::Node, "via") => via_node = member.member_id,
-                            _ => {}
-                        }
-                    }
-
-                    if from_way != 0 && to_way != 0 && via_node != 0 {
-                        importer.restrictions.push(OsmRestriction {
-                            from_way,
-                            to_way,
-                            via_node,
-                            restriction_type,
-                            except,
-                        });
+                let mut relation = OsmRelation::default();
+                for (key, value) in rel.tags() {
+                    relation.add_tag(key, value);
+                }
+                for member in rel.members() {
+                    let role = member.role().unwrap_or("");
+                    match member.member_type {
+                        RelMemberType::Way => relation.add_way(role, member.member_id),
+                        RelMemberType::Node => relation.add_node(role, member.member_id),
+                        RelMemberType::Relation => {}
                     }
                 }
+                importer.restrictions.extend(relation.restrictions());
             }
         })
         .map_err(|e| OsmError::Io(std::io::Error::other(e.to_string())))?;
@@ -245,6 +215,38 @@ mod tests {
         length_delimited_field(3, &way)
     }
 
+    fn restriction(id: u64, tags: [&[u64]; 2], roles: &[u64], members: [&[i64]; 2]) -> Vec<u8> {
+        let [keys, values] = tags;
+        let [member_ids, member_types] = members;
+        let member_types: Vec<u64> = member_types.iter().map(|&kind| kind as u64).collect();
+        let mut relation = varint_field(1, id);
+        relation.extend(packed_field(2, keys));
+        relation.extend(packed_field(3, values));
+        relation.extend(packed_field(8, roles));
+        relation.extend(delta_field(9, member_ids));
+        relation.extend(packed_field(10, &member_types));
+        length_delimited_field(4, &relation)
+    }
+
+    fn data_block(strings: &[&str], groups: &[Vec<u8>]) -> Vec<u8> {
+        let string_table: Vec<u8> = strings
+            .iter()
+            .flat_map(|string| length_delimited_field(1, string.as_bytes()))
+            .collect();
+        let mut block = length_delimited_field(1, &string_table);
+        for group in groups {
+            block.extend(length_delimited_field(2, group));
+        }
+        file_block(b"OSMData", &block)
+    }
+
+    fn one_road() -> Vec<u8> {
+        let mut nodes = pbf_node(1, 43.72, 7.41, &[], &[]);
+        nodes.extend(pbf_node(2, 43.73, 7.42, &[], &[]));
+        let ways = pbf_way(100, &[1], &[2], &[1, 2]);
+        data_block(&["", "highway", "primary"], &[nodes, ways])
+    }
+
     fn parse_written_pbf(name: &str, contents: &[u8]) -> Graph {
         let path =
             std::env::temp_dir().join(format!("itinera-{}-{name}.osm.pbf", std::process::id()));
@@ -256,7 +258,7 @@ mod tests {
 
     #[test]
     fn the_header_bbox_becomes_the_graph_coverage() {
-        let graph = parse_written_pbf("with-bbox", &header_only_pbf(true));
+        let graph = parse_written_pbf("with-bbox", &[header_only_pbf(true), one_road()].concat());
 
         let coverage = graph.coverage().unwrap();
         assert!((coverage.min_lon - MONACO_LEFT).abs() < 1e-9);
@@ -267,7 +269,7 @@ mod tests {
 
     #[test]
     fn a_header_without_a_bbox_leaves_the_graph_without_one() {
-        let graph = parse_written_pbf("no-bbox", &header_only_pbf(false));
+        let graph = parse_written_pbf("no-bbox", &[header_only_pbf(false), one_road()].concat());
 
         assert!(graph.declared_bounds.is_none());
     }
@@ -303,11 +305,6 @@ mod tests {
         let [except, bicycle, traffic_signals] = [11, 12, 13];
         let [node_member, way_member] = [0, 1];
 
-        let string_table: Vec<u8> = strings
-            .iter()
-            .flat_map(|string| length_delimited_field(1, string.as_bytes()))
-            .collect();
-
         let mut nodes = pbf_node(1, 48.00, 2.00, &[], &[]);
         nodes.extend(pbf_node(2, 48.01, 2.01, &[], &[]));
         nodes.extend(pbf_node(3, 48.00, 2.02, &[highway], &[traffic_signals]));
@@ -316,22 +313,18 @@ mod tests {
         let mut ways = pbf_way(100, &[highway, oneway], &[primary, minus_one], &[1, 2, 3]);
         ways.extend(pbf_way(101, &[highway], &[primary], &[3, 4]));
 
-        let mut relation = varint_field(1, 1000);
-        relation.extend(packed_field(2, &[type_key, restriction, except]));
-        relation.extend(packed_field(3, &[restriction, no_left_turn, bicycle]));
-        relation.extend(packed_field(8, &[from, via, to]));
-        relation.extend(delta_field(9, &[101, 3, 100]));
-        relation.extend(packed_field(10, &[way_member, node_member, way_member]));
-        let relations = length_delimited_field(4, &relation);
+        let relations = self::restriction(
+            1000,
+            [
+                &[type_key, restriction, except],
+                &[restriction, no_left_turn, bicycle],
+            ],
+            &[from, via, to],
+            [&[101, 3, 100], &[way_member, node_member, way_member]],
+        );
+        let block = data_block(&strings, &[nodes, ways, relations]);
 
-        let mut block = length_delimited_field(1, &string_table);
-        for group in [nodes, ways, relations] {
-            block.extend(length_delimited_field(2, &group));
-        }
-        let mut file = header_only_pbf(false);
-        file.extend(file_block(b"OSMData", &block));
-
-        let graph = parse_written_pbf("roads", &file);
+        let graph = parse_written_pbf("roads", &[header_only_pbf(false), block].concat());
 
         assert_eq!(graph.num_nodes(), 3);
         assert_eq!(graph.num_edges(), 4);
@@ -362,6 +355,47 @@ mod tests {
         assert!(is_banned(onto_bent_road, TravelMode::Car));
         assert!(!is_banned(off_bent_road, TravelMode::Car));
         assert!(!is_banned(onto_bent_road, TravelMode::Bicycle));
+    }
+
+    #[test]
+    fn a_no_entry_with_two_from_ways_bans_both() {
+        let strings = [
+            "",
+            "highway",
+            "primary",
+            "type",
+            "restriction",
+            "no_entry",
+            "from",
+            "via",
+            "to",
+        ];
+        let mut nodes = pbf_node(1, 48.00, 2.00, &[], &[]);
+        nodes.extend(pbf_node(2, 48.00, 2.01, &[], &[]));
+        nodes.extend(pbf_node(3, 48.00, 2.02, &[], &[]));
+        nodes.extend(pbf_node(4, 48.01, 2.01, &[], &[]));
+        let mut ways = pbf_way(100, &[1], &[2], &[1, 2]);
+        ways.extend(pbf_way(101, &[1], &[2], &[3, 2]));
+        ways.extend(pbf_way(102, &[1], &[2], &[2, 4]));
+        let relations = restriction(
+            1000,
+            [&[3, 4], &[4, 5]],
+            &[6, 6, 7, 8],
+            [&[100, 101, 2, 102], &[1, 1, 0, 1]],
+        );
+        let block = data_block(&strings, &[nodes, ways, relations]);
+
+        let graph = parse_written_pbf("no-entry", &[header_only_pbf(false), block].concat());
+
+        let junction = graph.nodes.iter().find(|node| node.osm_id == 2).unwrap();
+        for way in [100, 101] {
+            assert!(graph.turn_is_banned(
+                junction.id,
+                DirectedWay::new(way, false),
+                DirectedWay::new(102, false),
+                TravelMode::Car,
+            ));
+        }
     }
 
     #[test]

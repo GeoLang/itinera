@@ -305,6 +305,35 @@ impl Graph {
         closest
     }
 
+    fn other_direction(&self, edge_index: usize) -> Option<usize> {
+        let edge = &self.edges[edge_index];
+        let first_leaving = self.offsets[edge.to.0 as usize] as usize;
+        self.outgoing_edges(edge.to)
+            .iter()
+            .zip(first_leaving..)
+            .find(|&(other, other_index)| {
+                other_index != edge_index
+                    && other.to == edge.from
+                    && other.way_id == edge.way_id
+                    && other.geometry.iter().eq(edge.geometry.iter().rev())
+            })
+            .map(|(_, other_index)| other_index)
+    }
+
+    pub fn open_roads(&self, profile: &SpeedProfile) -> impl Iterator<Item = &Edge> {
+        self.edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| self.is_open_to(edge, profile))
+            .filter(|&(edge_index, edge)| {
+                !edge.runs_against_way
+                    || self
+                        .other_direction(edge_index)
+                        .is_none_or(|other| !self.is_open_to(&self.edges[other], profile))
+            })
+            .map(|(_, edge)| edge)
+    }
+
     fn road_point(&self, closest: &ClosestOnEdge, profile: &SpeedProfile) -> RoadPoint {
         let edge = &self.edges[closest.edge_index];
         let bends_before = closest.segment;
@@ -327,22 +356,10 @@ impl Graph {
         let after_m = coord.distance_to(line_after[0]) + length_m(line_after);
         let edge_fraction = before_m / (before_m + after_m);
 
-        let is_other_direction = |other: &Edge| {
-            other.to == edge.from
-                && other.way_id == edge.way_id
-                && other.geometry.iter().eq(edge.geometry.iter().rev())
-        };
-        let first_leaving = self.offsets[edge.to.0 as usize] as usize;
         let other_direction = self
-            .outgoing_edges(edge.to)
-            .iter()
-            .enumerate()
-            .map(|(nth, other)| (first_leaving + nth, other))
-            .find(|&(other_index, other)| {
-                other_index != closest.edge_index
-                    && is_other_direction(other)
-                    && self.is_open_to(other, profile)
-            });
+            .other_direction(closest.edge_index)
+            .map(|other_index| (other_index, &self.edges[other_index]))
+            .filter(|(_, other)| self.is_open_to(other, profile));
 
         let mut positions = vec![EdgePosition {
             edge_index: closest.edge_index,

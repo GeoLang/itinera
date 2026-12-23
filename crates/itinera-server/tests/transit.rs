@@ -1,5 +1,6 @@
 #[path = "../../itinera-transit/tests/fixture/mod.rs"]
 mod fixture;
+mod live;
 
 use std::path::Path;
 use std::sync::LazyLock;
@@ -82,6 +83,8 @@ async fn a_plan_has_timed_legs_with_the_route_and_the_line() {
     );
     assert_eq!(ride["headsign"], "Route 1 headsign");
     assert_eq!(ride["headway_s"], Value::Null);
+    assert_eq!(ride["live"], false);
+    assert_eq!(ride["alerts"], json!([]));
     assert_eq!(ride["from"]["name"], "A Street");
     assert_eq!(ride["from"]["pickup_type"], 0);
     assert_eq!(ride["to"]["drop_off_type"], 0);

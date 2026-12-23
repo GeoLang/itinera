@@ -6,11 +6,13 @@
 //! Enterprise features: Prometheus metrics, JWT auth, health/readiness probes.
 
 mod handlers;
+mod live_feeds;
 pub mod metrics;
 mod state;
 mod transit;
 
 pub use handlers::router;
+pub use live_feeds::LiveFeed;
 pub use state::AppState;
 
 /// Initialise the tracing subscriber (call once at startup).

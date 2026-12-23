@@ -231,12 +231,12 @@ impl StopWalks {
                     .push(stop_index);
             }
         }
-        let mut transfers_from: HashMap<u32, Vec<(u32, TransferRule)>> = HashMap::new();
+        let mut transfer_rules_from: HashMap<u32, HashMap<u32, TransferRule>> = HashMap::new();
         for transfer in &timetable.transfers {
-            transfers_from
+            transfer_rules_from
                 .entry(transfer.from)
                 .or_default()
-                .push((transfer.to, transfer.rule));
+                .insert(transfer.to, transfer.rule);
         }
         let mut station_walks_from: HashMap<u32, Vec<&StationWalk>> = HashMap::new();
         for walk in &timetable.station_walks {
@@ -313,11 +313,12 @@ impl StopWalks {
             }
             changes.insert(from, change(from, 0, ChangeWay::InsideTheStation));
 
-            for &(to, rule) in transfers_from.get(&from).into_iter().flatten() {
+            for (&to, &rule) in transfer_rules_from.get(&from).into_iter().flatten() {
                 let Some(change) = changes.get_mut(&to) else {
                     continue;
                 };
                 change.ready_after_s = match rule {
+                    TransferRule::Recommended => change.walk_s + CHANGE_S,
                     TransferRule::VehicleWaits => change.walk_s,
                     TransferRule::MinimumTime(seconds) => seconds.max(change.walk_s + CHANGE_S),
                     TransferRule::NotPossible => {

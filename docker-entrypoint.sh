@@ -35,6 +35,15 @@ fi
 
 if [ "$1" = "serve" ] && ls /data/gtfs/*.zip >/dev/null 2>&1; then
     set -- "$@" --gtfs /data/gtfs
+    # the shell replaces ? in an unquoted url by a matching file name
+    set -f
+    for url in $GTFS_TRIP_UPDATES_URLS; do
+        set -- "$@" --trip-updates "$url"
+    done
+    for url in $GTFS_SERVICE_ALERTS_URLS; do
+        set -- "$@" --service-alerts "$url"
+    done
+    set +f
 fi
 
 exec $run_as itinera "$@"

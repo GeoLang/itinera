@@ -11,6 +11,5 @@ mod types;
 pub use hmm::match_trace;
 pub use network::RoadNetwork;
 pub use types::{
-    GpsPoint, MapMatchRequest, MapMatchResult, MatchProfile, MatchedPoint, MatchedSegment,
-    RoadSegment,
+    GpsPoint, MapMatchRequest, MapMatchResult, MatchedPoint, MatchedSegment, RoadSegment,
 };
