@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-22
+
 - 2026-12-22: each route step has a `location`, the `[lat, lon]` where it starts, in `GET /route`
   and in the walks of `GET /transit/plan`. Steps that go straight on or turn slightly along one
   road are one step.
