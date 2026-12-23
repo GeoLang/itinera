@@ -238,8 +238,17 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [journeys]
+                required: [alerts, journeys]
                 properties:
+                  alerts:
+                    type: array
+                    description: >-
+                      Alerts that name only an agency or a `route_type`, for the ones the journeys
+                      use, and active during such a journey. When every journey is a walk, the
+                      alerts of all agencies that are active at `departure`, within
+                      `window_minutes` after it, or at `arrival`.
+                    items:
+                      $ref: '#/components/schemas/TransitAlert'
                   journeys:
                     type: array
                     items:
@@ -266,7 +275,18 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ErrorResponse'
+                type: object
+                required: [error, alerts]
+                properties:
+                  error:
+                    type: string
+                  alerts:
+                    type: array
+                    description: >-
+                      Alerts of all agencies that name only an agency or a `route_type`, and are
+                      active at `departure`, within `window_minutes` after it, or at `arrival`
+                    items:
+                      $ref: '#/components/schemas/TransitAlert'
         '503':
           $ref: '#/components/responses/TransitUnavailable'
 

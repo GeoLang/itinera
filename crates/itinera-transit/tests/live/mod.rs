@@ -597,6 +597,176 @@ fn a_ride_has_the_alerts_of_its_route_stops_and_trip() {
     assert!(!first_and_second[0].is_live);
 }
 
+fn of_agency(id: &str) -> EntitySelector {
+    EntitySelector {
+        agency_id: Some(id.to_string()),
+        ..EntitySelector::default()
+    }
+}
+
+fn of_type(route_type: i32) -> EntitySelector {
+    EntitySelector {
+        route_type: Some(route_type),
+        ..EntitySelector::default()
+    }
+}
+
+fn apply_alerts(network: &TransitNetwork, zip: Option<&str>, alerts: Vec<Alert>) {
+    let entities = alerts.into_iter().map(|alert| FeedEntity {
+        id: "1".to_string(),
+        trip_update: None,
+        alert: Some(alert),
+    });
+    let message = live_message(NOW, zip, entities.collect());
+    assert_eq!(
+        network.apply_live(&[&message], system_time(NOW)),
+        NO_PROBLEM
+    );
+}
+
+fn agency_headers(network: &TransitNetwork, time: TripTime, journeys: &[Journey]) -> Vec<String> {
+    network
+        .agency_alerts(time, journeys)
+        .iter()
+        .map(|alert| alert.header[0].text.clone())
+        .collect()
+}
+
+fn leaving_at(local_time: &str) -> TripTime {
+    TripTime::DepartAt(parse_local_time(local_time).unwrap())
+}
+
+#[test]
+fn an_agency_alert_is_for_the_trips_that_use_the_agency_or_its_route_type() {
+    let mut feed = FeedText::standard();
+    feed.set(
+        "agency.txt",
+        "agency_id,agency_name,agency_url,agency_timezone
+1,West Transit,https://example.com,America/Toronto
+2,East Transit,https://example.com,America/Toronto",
+    );
+    feed.set(
+        "routes.txt",
+        "route_id,agency_id,route_short_name,route_long_name,route_type,route_color
+1,1,1,West,3,
+2,2,2,East,0,
+3,1,3,Slow,3,",
+    );
+    let network = load(&[&feed]);
+    let mut detour = alert_for("detour of route 1", of_agency("1"));
+    detour.informed_entity.push(on_route("1"));
+    let mut unknown_route = alert_for("detour of a new route", of_agency("1"));
+    unknown_route.informed_entity.push(on_route("99"));
+    let type_in_agency = |header: &str, route_type: i32, agency: &str| {
+        let selector = EntitySelector {
+            route_type: Some(route_type),
+            ..of_agency(agency)
+        };
+        alert_for(header, selector)
+    };
+    let alerts = vec![
+        alert_for("west", of_agency("1")),
+        alert_for("east", of_agency("2")),
+        alert_for("unknown agency", of_agency("9")),
+        alert_for("no selector value", EntitySelector::default()),
+        alert_for("buses", of_type(3)),
+        alert_for("trams", of_type(0)),
+        alert_for("ferries", of_type(4)),
+        type_in_agency("trams of west", 0, "1"),
+        type_in_agency("trams of east", 0, "2"),
+        detour,
+        unknown_route,
+    ];
+    apply_alerts(&network, None, alerts);
+    let time = leaving_at("2026-12-22T07:55");
+
+    let on_west_only = journeys(&network, TO_C);
+    assert_eq!(
+        agency_headers(&network, time, &on_west_only),
+        ["west", "buses"]
+    );
+    let first_ride = rides(&on_west_only[0])[0];
+    assert_eq!(first_ride.alerts.len(), 1);
+    assert_eq!(first_ride.alerts[0].header[0].text, "detour of route 1");
+
+    let of_everyone = ["west", "east", "buses", "trams", "trams of east"];
+    let on_both = journeys(&network, TO_E);
+    assert_eq!(agency_headers(&network, time, &on_both), of_everyone);
+    assert_eq!(agency_headers(&network, time, &[]), of_everyone);
+    let on_foot = journeys(&network, 500.0);
+    assert!(on_foot.iter().all(|journey| journey.ride_count() == 0));
+    assert_eq!(agency_headers(&network, time, &on_foot), of_everyone);
+}
+
+#[test]
+fn an_agency_alert_is_active_during_a_trip_or_at_the_requested_time() {
+    let network = load(&[&FeedText::standard()]);
+    let active = |header: &str, start: &str, end: &str| Alert {
+        active_period: vec![TimeRange {
+            start: Some(unix_seconds(start)),
+            end: Some(unix_seconds(end)),
+        }],
+        ..alert_for(header, of_agency("1"))
+    };
+    let alerts = vec![
+        active("before", "2026-12-22T07:00", "2026-12-22T07:56"),
+        active("during", "2026-12-22T08:10", "2026-12-22T08:15"),
+        active("after", "2026-12-22T08:25", "2026-12-22T09:00"),
+    ];
+    apply_alerts(&network, None, alerts);
+
+    let time = leaving_at("2026-12-22T07:55");
+    let bus_from_8_00_to_8_20 = journeys(&network, TO_C);
+    assert_eq!(
+        agency_headers(&network, time, &bus_from_8_00_to_8_20),
+        ["during"]
+    );
+    assert_eq!(agency_headers(&network, time, &[]), ["before"]);
+    let within = |minutes| TripTime::DepartWithin {
+        from: parse_local_time("2026-12-22T07:55").unwrap(),
+        minutes,
+    };
+    assert_eq!(
+        agency_headers(&network, within(20), &[]),
+        ["before", "during"]
+    );
+}
+
+#[test]
+fn an_agency_alert_is_only_for_the_agency_of_its_zip() {
+    let mut second = FeedText::standard();
+    second.set(
+        "agency.txt",
+        "agency_name,agency_url,agency_timezone\nNo Id Transit,https://example.com,America/Toronto",
+    );
+    second.set(
+        "routes.txt",
+        "route_id,route_short_name,route_type\n1,1,3\n2,2,0\n3,3,3",
+    );
+    second.set_stops(&[
+        ("A", 0.0),
+        ("B", 4_000.0),
+        ("C", 5_000.0),
+        ("D", 10_250.0),
+        ("E", 15_000.0),
+    ]);
+    let network = load(&[&FeedText::standard(), &second]);
+    let time = leaving_at("2026-12-22T07:55");
+    let shown_to_c = |zip: &str| {
+        apply_alerts(
+            &network,
+            Some(zip),
+            vec![alert_for("strike", of_agency("1"))],
+        );
+        agency_headers(&network, time, &journeys(&network, TO_C)).len()
+    };
+
+    // C of the second zip is 5 km from the destination
+    assert_eq!(shown_to_c("feed-0.zip"), 1);
+    assert_eq!(shown_to_c("feed-1.zip"), 0);
+    assert_eq!(agency_headers(&network, time, &[]), ["strike"]);
+}
+
 #[test]
 fn bytes_that_are_no_message_are_refused() {
     for bytes in [b"<!DOCTYPE html>".as_slice(), b"", b"{\"error\": 1}"] {

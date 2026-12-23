@@ -440,6 +440,7 @@ fn read_routes(
             route_type: row.number(route_type)?,
             color: color.map(str::to_string),
             agency: agency.name.clone(),
+            agency_id: agency.id.clone(),
         }));
         Ok(())
     })?;

@@ -13,7 +13,7 @@ use crate::day_timetable::{DayTimetable, SECONDS_PER_DAY, seconds_between, times
 use crate::error::{FeedError, TransitError};
 use crate::feed::read_feeds;
 use crate::journey::{Journey, JourneyBuilder};
-use crate::live::{LiveMessage, LiveTimes, unix_seconds};
+use crate::live::{LiveMessage, LiveTimes, ServiceAlert, unix_seconds};
 use crate::raptor::{Ends, FastestRides, Search};
 use crate::stop_walks::{Place, StopWalks, direct_walk_s};
 use crate::timetable::{Feed, LeftOutForWheelchair, Timetable};
@@ -355,6 +355,20 @@ impl TransitNetwork {
             });
         }
         Ok(journeys)
+    }
+
+    #[must_use]
+    pub fn agency_alerts(&self, time: TripTime, journeys: &[Journey]) -> Vec<Arc<ServiceAlert>> {
+        let live = self.days().live.clone();
+        if journeys.iter().any(|journey| journey.ride_count() > 0) {
+            return live.agency_alerts_for(journeys);
+        }
+        let start = timestamp(&self.timetable.time_zone, time.local_time());
+        let end = match time {
+            TripTime::DepartWithin { minutes, .. } => start + i64::from(minutes).minutes(),
+            TripTime::DepartAt(_) | TripTime::ArriveBy(_) => start,
+        };
+        live.agency_alerts_between(start, end)
     }
 
     fn check_service_dates(&self, local_time: DateTime) -> Result<(), TransitError> {

@@ -12,7 +12,8 @@ use crate::gtfs_realtime::{
     Alert, EntitySelector, FeedMessage, StopScheduleRelationship, StopTimeEvent, StopTimeUpdate,
     TranslatedString, Translation, TripDescriptor, TripScheduleRelationship, TripUpdate,
 };
-use crate::timetable::{FeedIds, StopTime, Timetable, Trip};
+use crate::journey::{Journey, Leg};
+use crate::timetable::{FeedIds, Route, StopTime, Timetable, Trip};
 
 const LONGEST_AGE_S: i64 = 300;
 
@@ -48,7 +49,12 @@ pub(crate) enum LiveTrip {
 struct AlertInTimetable {
     alert: Arc<ServiceAlert>,
     active_s: Vec<RangeInclusive<i64>>,
-    selectors: Vec<SelectorInTimetable>,
+    scope: AlertScope,
+}
+
+enum AlertScope {
+    Rides(Vec<SelectorInTimetable>),
+    AgencyWide(Vec<Arc<Route>>),
 }
 
 struct SelectorInTimetable {
@@ -93,7 +99,7 @@ impl LiveTimes {
         let mut trip_ids_in_the_timetable = 0;
         for entity in &live.message.entity {
             if let Some(alert) = &entity.alert {
-                self.alerts.extend(alert_in(ids, alert));
+                self.alerts.extend(alert_in(timetable, ids, alert));
             }
             let Some(update) = &entity.trip_update else {
                 continue;
@@ -134,18 +140,63 @@ impl LiveTimes {
     }
 
     pub fn alerts_for(&self, ride: &RiddenPart) -> Vec<Arc<ServiceAlert>> {
-        let (departure_s, arrival_s) = (ride.departure.as_second(), ride.arrival.as_second());
         self.alerts
             .iter()
-            .filter(|alert| {
-                let is_active = alert
-                    .active_s
-                    .iter()
-                    .any(|active| *active.start() <= arrival_s && departure_s <= *active.end());
-                is_active && alert.selectors.iter().any(|selector| selector.is_for(ride))
+            .filter(|alert| match &alert.scope {
+                AlertScope::Rides(selectors) => {
+                    alert.is_active_between(ride.departure, ride.arrival)
+                        && selectors.iter().any(|selector| selector.is_for(ride))
+                }
+                AlertScope::AgencyWide(_) => false,
             })
             .map(|alert| alert.alert.clone())
             .collect()
+    }
+
+    pub fn agency_alerts_for(&self, journeys: &[Journey]) -> Vec<Arc<ServiceAlert>> {
+        self.agency_alerts(|alert, routes| {
+            journeys.iter().any(|journey| {
+                let uses_a_route = journey.legs.iter().any(|leg| match leg {
+                    Leg::Ride(ride) => routes.iter().any(|route| Arc::ptr_eq(route, &ride.route)),
+                    Leg::Walk(_) => false,
+                });
+                uses_a_route
+                    && alert.is_active_between(
+                        journey.departure.timestamp(),
+                        journey.arrival.timestamp(),
+                    )
+            })
+        })
+    }
+
+    pub fn agency_alerts_between(
+        &self,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> Vec<Arc<ServiceAlert>> {
+        self.agency_alerts(|alert, _| alert.is_active_between(start, end))
+    }
+
+    fn agency_alerts(
+        &self,
+        applies: impl Fn(&AlertInTimetable, &[Arc<Route>]) -> bool,
+    ) -> Vec<Arc<ServiceAlert>> {
+        self.alerts
+            .iter()
+            .filter(|alert| match &alert.scope {
+                AlertScope::AgencyWide(routes) => applies(alert, routes),
+                AlertScope::Rides(_) => false,
+            })
+            .map(|alert| alert.alert.clone())
+            .collect()
+    }
+}
+
+impl AlertInTimetable {
+    fn is_active_between(&self, start: Timestamp, end: Timestamp) -> bool {
+        self.active_s
+            .iter()
+            .any(|active| *active.start() <= end.as_second() && start.as_second() <= *active.end())
     }
 }
 
@@ -185,15 +236,8 @@ fn feed_index(timetable: &Timetable, zip: Option<&str>) -> Result<usize, String>
     }
 }
 
-fn alert_in(ids: &FeedIds, alert: &Alert) -> Option<AlertInTimetable> {
-    let selectors: Vec<SelectorInTimetable> = alert
-        .informed_entity
-        .iter()
-        .filter_map(|selector| selector_in(ids, selector))
-        .collect();
-    if selectors.is_empty() {
-        return None;
-    }
+fn alert_in(timetable: &Timetable, ids: &FeedIds, alert: &Alert) -> Option<AlertInTimetable> {
+    let scope = alert_scope(timetable, ids, &alert.informed_entity)?;
     let seconds = |time: u64| i64::try_from(time).unwrap_or(i64::MAX);
     let mut active_s: Vec<RangeInclusive<i64>> = alert
         .active_period
@@ -215,8 +259,56 @@ fn alert_in(ids: &FeedIds, alert: &Alert) -> Option<AlertInTimetable> {
             url: translations(&alert.url),
         }),
         active_s,
-        selectors,
+        scope,
     })
+}
+
+fn alert_scope(
+    timetable: &Timetable,
+    ids: &FeedIds,
+    selectors: &[EntitySelector],
+) -> Option<AlertScope> {
+    if selectors.iter().any(names_a_route_trip_or_stop) {
+        let selectors: Vec<SelectorInTimetable> = selectors
+            .iter()
+            .filter(|selector| names_a_route_trip_or_stop(selector))
+            .filter_map(|selector| selector_in(ids, selector))
+            .collect();
+        return (!selectors.is_empty()).then_some(AlertScope::Rides(selectors));
+    }
+    let routes: Vec<Arc<Route>> = ids
+        .routes
+        .values()
+        .map(|&route| &timetable.routes[route as usize])
+        .filter(|route| {
+            selectors
+                .iter()
+                .any(|selector| is_for_agency_or_type_of(selector, route))
+        })
+        .cloned()
+        .collect();
+    (!routes.is_empty()).then_some(AlertScope::AgencyWide(routes))
+}
+
+fn names_a_route_trip_or_stop(selector: &EntitySelector) -> bool {
+    let trip = selector.trip.as_ref();
+    selector.route_id.is_some()
+        || selector.stop_id.is_some()
+        || trip.is_some_and(|trip| trip.trip_id.is_some() || trip.route_id.is_some())
+}
+
+fn is_for_agency_or_type_of(selector: &EntitySelector, route: &Route) -> bool {
+    if selector.agency_id.is_none() && selector.route_type.is_none() {
+        return false;
+    }
+    // gtfs agency_id can be empty in a feed with one agency
+    let is_for_agency = selector.agency_id.is_none()
+        || route.agency_id.is_none()
+        || selector.agency_id == route.agency_id;
+    let is_for_type = selector
+        .route_type
+        .is_none_or(|route_type| route_type == i32::from(route.route_type));
+    is_for_agency && is_for_type
 }
 
 fn selector_in(ids: &FeedIds, selector: &EntitySelector) -> Option<SelectorInTimetable> {
@@ -227,10 +319,6 @@ fn selector_in(ids: &FeedIds, selector: &EntitySelector) -> Option<SelectorInTim
         .or_else(|| trip.and_then(|trip| trip.route_id.as_ref()));
     let trip_id = trip.and_then(|trip| trip.trip_id.as_ref());
     let stop_id = selector.stop_id.as_ref();
-    // a selector for a whole agency fits every leg, toronto has one on the alert of a single route
-    if route_id.is_none() && trip_id.is_none() && stop_id.is_none() {
-        return None;
-    }
     let route = route_id.map(|id| ids.routes.get(id).copied());
     let trips = trip_id.map(|id| ids.trips.get(id).cloned());
     let stops = stop_id.map(|id| ids.stops.get(id).cloned());

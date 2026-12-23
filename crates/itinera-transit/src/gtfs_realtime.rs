@@ -122,8 +122,12 @@ pub struct TimeRange {
 
 #[derive(Clone, PartialEq, Message)]
 pub struct EntitySelector {
+    #[prost(string, optional, tag = "1")]
+    pub agency_id: Option<String>,
     #[prost(string, optional, tag = "2")]
     pub route_id: Option<String>,
+    #[prost(int32, optional, tag = "3")]
+    pub route_type: Option<i32>,
     #[prost(message, optional, tag = "4")]
     pub trip: Option<TripDescriptor>,
     #[prost(string, optional, tag = "5")]

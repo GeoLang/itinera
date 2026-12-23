@@ -184,6 +184,55 @@ async fn a_live_feed_that_fails_leaves_the_schedule_in_use() {
     assert_eq!(first_ride(&state).await["live"], true);
 }
 
+#[tokio::test]
+async fn an_alert_for_a_whole_agency_is_in_the_answer_once_also_without_a_trip() {
+    let strike = Alert {
+        informed_entity: vec![EntitySelector {
+            agency_id: Some("1".to_string()),
+            ..EntitySelector::default()
+        }],
+        header_text: Some(TranslatedString {
+            translation: vec![Translation {
+                text: "Strike".to_string(),
+                language: Some("en".to_string()),
+            }],
+        }),
+        ..Alert::default()
+    };
+    let message = FeedMessage {
+        header: FeedHeader {
+            gtfs_realtime_version: "2.0".to_string(),
+            timestamp: None,
+        },
+        entity: vec![FeedEntity {
+            id: "1".to_string(),
+            trip_update: None,
+            alert: Some(strike),
+        }],
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let (agency, feed) = agency_on_loopback(&message.encode_to_vec()).await;
+    let state = state_reading(directory.path(), feed, CHECK_EVERY).await;
+    agency.is_read_twice().await;
+    let expected = json!([{
+        "header": [{"language": "en", "text": "Strike"}], "description": [], "url": []
+    }]);
+
+    let uri = plan_uri(0.0, 15_000.0, "&departure=2026-12-22T07:55");
+    let (status, body) = get(&state, &uri).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["alerts"], expected);
+    for leg in body["journeys"][0]["legs"].as_array().unwrap() {
+        assert!(leg["kind"] == "walk" || leg["alerts"] == json!([]));
+    }
+
+    let uri = plan_uri(0.0, 15_000.0, "&departure=2026-12-25T23:55");
+    let (status, body) = get(&state, &uri).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body["error"].as_str().unwrap().contains("no trip"));
+    assert_eq!(body["alerts"], expected);
+}
+
 #[test]
 fn a_live_feed_is_a_url_with_or_without_a_zip() {
     let shown = |text: &str| text.parse::<LiveFeed>().map(|feed| feed.to_string());

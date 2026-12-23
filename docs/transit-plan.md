@@ -369,6 +369,7 @@ returns an empty list.
 
 ```json
 {
+  "alerts": [],
   "journeys": [{
     "departure": "2026-12-22T08:31:00-05:00",
     "arrival": "2026-12-22T08:58:20-05:00",
@@ -396,7 +397,7 @@ departure is moved to the latest time that still catches the first ride. When
 the direct walk is within `max_walk_s`, it is returned as a journey with 0 rides.
 A ride's line is its part of the shape, cut by `shape_dist_traveled` or else at
 the closest points in stop order. Without a shape it is straight lines between
-stops. No journey is a 404, as for `/route`.
+stops. No journey is a 404, as for `/route`, with `alerts` beside `error`.
 
 `GET /transit/isochrone` (phase 3) takes `lat`, `lon`, `departure`, `max_seconds`
 (at most 7200), `max_walk_s` and `wheelchair`:
@@ -507,8 +508,13 @@ after the outer ring.
 - A response is at most 32 MiB and 10 s. When a read fails, the last message is used until it is 5
   minutes old, and the reason is logged once.
 - `ServiceAlerts` from the URLs given with `--service-alerts` are returned with a leg when they are
-  for its route, its trip, or the stop where it starts or ends. An alert for a whole agency is left
-  out: Toronto has one on a detour of route 501. Vehicle positions are left out.
+  for its route, its trip, or the stop where it starts or ends. Vehicle positions are left out.
+- An alert that names only an agency or a `route_type` is returned once, in `alerts` beside
+  `journeys`, when a journey rides a route of that agency or type and the alert is active during the
+  journey. Without a ride, the alerts of every agency that are active at the requested time are
+  returned, also in the 404. An alert that names a route, a trip or a stop too is only on the legs.
+- Toronto publishes some detours of one route with only its agency, for example one of route 501,
+  so they are returned like a strike. The message has no field that tells them apart.
 - The message types are declared in `src/gtfs_realtime.rs` with
   [`prost`](https://crates.io/crates/prost) 0.14.6, only the fields that are used.
   [`gtfs-realtime`](https://crates.io/crates/gtfs-realtime) 0.2.0, 2025-07-21, and `prost-build`
@@ -542,7 +548,7 @@ Phase 1:
 Phase 2 adds Leave at or Arrive by, and Later departures. Phase 3 adds `transit`
 and a time to the service area side of `TravelTimePanel` and to
 `analysis.travel_time`. The OD matrix keeps the four road profiles. Phase 4 adds a
-Wheelchair switch. Phase 5 marks live legs and shows alerts.
+Wheelchair switch. Phase 5 marks live legs and shows alerts, the ones for a whole agency above the trips.
 
 ## Agent tool
 

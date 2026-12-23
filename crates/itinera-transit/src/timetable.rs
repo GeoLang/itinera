@@ -166,6 +166,7 @@ pub struct Route {
     pub route_type: u16,
     pub color: Option<String>,
     pub agency: String,
+    pub agency_id: Option<String>,
 }
 
 impl Route {

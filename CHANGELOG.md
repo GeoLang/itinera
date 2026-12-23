@@ -8,6 +8,8 @@ All notable changes to this project will be documented in this file.
   read every 30 s. Trips and isochrones use the delays, cancellations and skipped stops, and a ride
   in `GET /transit/plan` has `live` and `alerts`. The Docker image takes the URLs in
   `GTFS_TRIP_UPDATES_URLS` and `GTFS_SERVICE_ALERTS_URLS`.
+- 2026-12-23: `GET /transit/plan` returns the alerts for a whole agency or route type once in `alerts`,
+  also in the 404 when no trip is found.
 - 2026-12-23: `GET /isochrone` and `itinera isochrone` obey turn restrictions.
 - 2026-12-23: `POST /match` matches a `walking` or `cycling` trace on the roads and paths open to that
   profile, and `driving` on roads open to cars, or to trucks with `--profile truck`. The first

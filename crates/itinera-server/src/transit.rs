@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
-use axum::response::Json;
+use axum::response::{IntoResponse, Json, Response};
 use itinera_graph::Coord;
 use itinera_transit::gtfs_realtime::Translation;
 use itinera_transit::{
@@ -109,9 +109,16 @@ struct SkippedRows {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct PlanResponse {
+    alerts: Vec<AlertResponse>,
     journeys: Vec<JourneyResponse>,
     #[serde(skip_serializing_if = "Option::is_none")]
     left_out_for_wheelchair: Option<LeftOutResponse>,
+}
+
+#[derive(Debug, Serialize)]
+struct NoJourneyResponse {
+    error: String,
+    alerts: Vec<AlertResponse>,
 }
 
 #[derive(Debug, Serialize)]
@@ -227,7 +234,7 @@ pub(crate) async fn transit_feeds(
 pub(crate) async fn transit_plan(
     State(state): State<AppState>,
     Query(params): Query<PlanQuery>,
-) -> Result<Json<PlanResponse>, Failure> {
+) -> Result<Response, Failure> {
     ::metrics::counter!("itinera_transit_plan_requests").increment(1);
     let network = loaded_network(&state)?;
     let request = TripRequest {
@@ -238,17 +245,33 @@ pub(crate) async fn transit_plan(
         traveller: traveller(params.wheelchair),
     };
     let left_out_for_wheelchair = left_out(&network, request.traveller);
+    let time = request.time;
 
     let graph = state.graph.clone();
-    let journeys = run_with_permit(&state.routing_permits, move || {
-        network.plan(&graph, &request).map_err(refusal)
+    let planning_network = network.clone();
+    let planned = run_with_permit(&state.routing_permits, move || {
+        planning_network.plan(&graph, &request).map_err(refusal)
     })
-    .await?;
+    .await;
 
-    Ok(Json(PlanResponse {
-        journeys: journeys.iter().map(JourneyResponse::from).collect(),
-        left_out_for_wheelchair,
-    }))
+    let agency_alerts = |journeys: &[Journey]| -> Vec<AlertResponse> {
+        let alerts = network.agency_alerts(time, journeys);
+        alerts.iter().map(|alert| (&**alert).into()).collect()
+    };
+    match planned {
+        Ok(journeys) => Ok(Json(PlanResponse {
+            alerts: agency_alerts(&journeys),
+            journeys: journeys.iter().map(JourneyResponse::from).collect(),
+            left_out_for_wheelchair,
+        })
+        .into_response()),
+        Err((StatusCode::NOT_FOUND, Json(ErrorResponse { error }))) => {
+            let alerts = agency_alerts(&[]);
+            let body = Json(NoJourneyResponse { error, alerts });
+            Ok((StatusCode::NOT_FOUND, body).into_response())
+        }
+        Err(failure) => Err(failure),
+    }
 }
 
 pub(crate) async fn transit_isochrone(
