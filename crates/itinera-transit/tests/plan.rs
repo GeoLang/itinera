@@ -2,11 +2,11 @@ mod fixture;
 
 use fixture::{FeedText, at, straight_road};
 use geo::{Area, Contains, LineString, Point, Polygon};
-use itinera_graph::Coord;
+use itinera_graph::{Coord, Graph};
 use itinera_transit::{
     DEFAULT_MAX_WALK_S, FeedError, Journey, Leg, RideLeg, TransitError, TransitIsochrone,
-    TransitIsochroneRequest, TransitNetwork, TripRequest, TripTime, local_time_with_offset,
-    parse_local_time,
+    TransitIsochroneRequest, TransitNetwork, Traveller, TripRequest, TripTime,
+    local_time_with_offset, parse_local_time,
 };
 
 fn feed_without_trips() -> FeedText {
@@ -43,6 +43,7 @@ fn plan_at(
             to: at(to_m, 0.0),
             time,
             max_walk_s,
+            traveller: Traveller::OnFoot,
         },
     )
 }
@@ -1131,6 +1132,7 @@ fn isochrone(
         departure: parse_local_time(departure).unwrap(),
         max_seconds,
         max_walk_s,
+        traveller: Traveller::OnFoot,
     };
     network.isochrone(&straight_road(), &request).unwrap()
 }
@@ -1250,4 +1252,337 @@ A,A,0,0,,\nB,B,0,{0:.12},0,S\nC,C,0,{1:.12},,\nS,Station,0,{0:.12},1,\nX,Entranc
     // 599 s left at B are 299 s at the entrance, under the 360 s to the next junction
     let [_, around_b] = polygons(&reached).try_into().unwrap();
     assert_strip(&around_b, 5_000.0, 5_000.0);
+}
+
+fn plan_in_wheelchair_on(
+    graph: &Graph,
+    network: &TransitNetwork,
+    from_m: f64,
+    to_m: f64,
+    time: TripTime,
+) -> Result<Vec<String>, String> {
+    let request = TripRequest {
+        from: at(from_m, 0.0),
+        to: at(to_m, 0.0),
+        time,
+        max_walk_s: DEFAULT_MAX_WALK_S,
+        traveller: Traveller::InWheelchair,
+    };
+    let journeys = network.plan(graph, &request);
+    journeys
+        .map(|journeys| summary(&journeys))
+        .map_err(|error| error.to_string())
+}
+
+fn plan_in_wheelchair(
+    network: &TransitNetwork,
+    from_m: f64,
+    to_m: f64,
+    departure: &str,
+) -> Result<Vec<String>, String> {
+    let time = TripTime::DepartAt(parse_local_time(departure).unwrap());
+    plan_in_wheelchair_on(&straight_road(), network, from_m, to_m, time)
+}
+
+fn set_accessible_trips(feed: &mut FeedText, trips: &[(&str, &str)]) {
+    let rows: Vec<String> = (1..)
+        .zip(trips)
+        .map(|(number, (route, access))| format!("{route},weekdays,trip-{number},{access}"))
+        .collect();
+    feed.set(
+        "trips.txt",
+        &format!(
+            "route_id,service_id,trip_id,wheelchair_accessible\n{}",
+            rows.join("\n")
+        ),
+    );
+}
+
+fn set_accessible_stops(feed: &mut FeedText, access_of_stops: [&str; 5]) {
+    let rows: Vec<String> = [
+        ("A", 0.0),
+        ("B", 5_000.0),
+        ("C", 10_000.0),
+        ("D", 10_250.0),
+        ("E", 15_000.0),
+    ]
+    .iter()
+    .zip(access_of_stops)
+    .map(|((id, east_m), access)| format!("{id},{id},0,{:.12},{access}", at(*east_m, 0.0).lon))
+    .collect();
+    feed.set(
+        "stops.txt",
+        &format!(
+            "stop_id,stop_name,stop_lat,stop_lon,wheelchair_boarding\n{}",
+            rows.join("\n")
+        ),
+    );
+}
+
+#[test]
+fn a_wheelchair_trip_skips_trips_that_are_not_marked_accessible() {
+    let mut feed = feed_without_trips();
+    for departure in [
+        ["08:00:00", "08:20:00"],
+        ["08:10:00", "08:30:00"],
+        ["08:20:00", "08:40:00"],
+    ] {
+        feed.add_trip("1", &[("A", departure[0]), ("C", departure[1])]);
+    }
+    set_accessible_stops(&mut feed, ["1"; 5]);
+    set_accessible_trips(&mut feed, &[("1", "2"), ("1", "1"), ("1", "0")]);
+    let network = load(&[&feed]).unwrap();
+    let from = || parse_local_time("2026-12-22T07:55").unwrap();
+
+    let only_the_second = Ok(vec!["08:10:00 to 08:30:00, 1 rides".to_string()]);
+    for time in [
+        TripTime::DepartAt(from()),
+        TripTime::DepartWithin {
+            from: from(),
+            minutes: 30,
+        },
+        TripTime::ArriveBy(parse_local_time("2026-12-22T08:45").unwrap()),
+    ] {
+        let journeys = plan_in_wheelchair_on(&straight_road(), &network, 0.0, 10_000.0, time);
+        assert_eq!(journeys, only_the_second, "{time:?}");
+    }
+    let on_foot = plan(&network, 0.0, 10_000.0, "2026-12-22T07:55");
+    assert_eq!(summary(&on_foot), ["08:00:00 to 08:20:00, 1 rides"]);
+    let left_out = network.left_out_for_wheelchair();
+    assert_eq!(left_out.trips_without_information, 1);
+    assert_eq!(left_out.stops_without_information, 0);
+}
+
+#[test]
+fn a_feed_without_accessibility_values_gives_no_wheelchair_trip_and_the_reason() {
+    let network = load(&[&FeedText::standard()]).unwrap();
+
+    let error = plan_in_wheelchair(&network, 0.0, 15_000.0, "2026-12-22T07:55").unwrap_err();
+
+    assert!(error.contains("no trip found in the 24 hours"), "{error}");
+    assert!(
+        error.contains("no wheelchair information for 8 trips"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_stop_that_is_not_marked_accessible_is_only_ridden_through() {
+    let journeys = |access_of_stops: [&str; 5], to_m: f64| {
+        let mut feed = FeedText::standard();
+        set_accessible_stops(&mut feed, access_of_stops);
+        set_accessible_trips(
+            &mut feed,
+            &[
+                ("1", "1"),
+                ("1", "1"),
+                ("1", "1"),
+                ("2", "1"),
+                ("2", "1"),
+                ("2", "1"),
+                ("2", "1"),
+                ("3", "1"),
+            ],
+        );
+        plan_in_wheelchair(&load(&[&feed]).unwrap(), 0.0, to_m, "2026-12-22T07:55")
+    };
+    let with_a_change = "08:00:00 to 08:34:00, 2 rides".to_string();
+    let slow_bus = "08:05:00 to 08:50:00, 1 rides".to_string();
+
+    for not_marked in ["", "0", "2"] {
+        assert_eq!(
+            journeys(["1", not_marked, "1", "1", "1"], 15_000.0),
+            Ok(vec![with_a_change.clone(), slow_bus.clone()])
+        );
+        assert!(journeys(["1", not_marked, "1", "1", "1"], 5_000.0).is_err());
+        assert_eq!(
+            journeys(["1", "1", not_marked, "1", "1"], 15_000.0),
+            Ok(vec![slow_bus.clone()])
+        );
+    }
+}
+
+fn feed_with_an_accessible_station(
+    [station, platform_b, entrance]: [&str; 3],
+    pathways: &str,
+) -> FeedText {
+    let mut feed = feed_with_a_station("", 5_500.0, pathways);
+    feed.set(
+        "stops.txt",
+        &format!(
+            "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station,wheelchair_boarding
+A,A,0,0,,,1
+B,B,0,{0:.12},0,S,{platform_b}
+C,C,0,{1:.12},0,S,1
+E,E,0,{2:.12},0,,1
+S,Station,0,{0:.12},1,,{station}
+X,Entrance,0,{3:.12},2,S,{entrance}",
+            at(5_000.0, 0.0).lon,
+            at(5_250.0, 0.0).lon,
+            at(15_000.0, 0.0).lon,
+            at(5_500.0, 0.0).lon
+        ),
+    );
+    set_accessible_trips(&mut feed, &[("1", "1"), ("2", "1"), ("2", "1"), ("2", "1")]);
+    feed
+}
+
+#[test]
+fn a_platform_and_an_entrance_without_a_value_have_the_one_of_their_station() {
+    let is_reached = |access: [&str; 3]| {
+        let feed = feed_with_an_accessible_station(access, "1,X,B,5,1,,60");
+        let network = load(&[&feed]).unwrap();
+        plan_in_wheelchair(&network, 0.0, 5_500.0, "2026-12-22T07:55").is_ok()
+    };
+
+    assert!(is_reached(["1", "", ""]));
+    assert!(is_reached(["1", "0", "0"]));
+    assert!(is_reached(["2", "1", "1"]));
+    assert!(!is_reached(["2", "", "1"]));
+    assert!(!is_reached(["2", "1", ""]));
+    assert!(!is_reached(["1", "2", "1"]));
+    assert!(!is_reached(["1", "1", "2"]));
+    assert!(!is_reached(["", "", "1"]));
+    assert!(!is_reached(["", "1", ""]));
+
+    let feed = feed_with_an_accessible_station(["", "", ""], "1,X,B,5,1,,60");
+    let left_out = load(&[&feed]).unwrap().left_out_for_wheelchair();
+    assert_eq!(left_out.stops_without_information, 1);
+    assert_eq!(left_out.entrances_without_information, 1);
+}
+
+#[test]
+fn a_wheelchair_takes_the_elevator_and_not_the_stairs() {
+    let journeys = |to_m: f64, pathways: &str| {
+        let feed = feed_with_an_accessible_station(["1", "", ""], pathways);
+        let network = load(&[&feed]).unwrap();
+        let departure = "2026-12-22T07:55";
+        (
+            summary(&plan(&network, 0.0, to_m, departure))[0].clone(),
+            plan_in_wheelchair(&network, 0.0, to_m, departure),
+        )
+    };
+    let first = |(on_foot, in_wheelchair): (String, Result<Vec<String>, String>)| {
+        (on_foot, in_wheelchair.unwrap()[0].clone())
+    };
+
+    let to_the_street = "1,X,B,2,1,,30\n2,X,B,5,1,,90";
+    assert_eq!(
+        first(journeys(5_500.0, to_the_street)),
+        (
+            "08:00:00 to 08:10:30, 1 rides".to_string(),
+            "08:00:00 to 08:11:30, 1 rides".to_string()
+        )
+    );
+    // the trips from C leave at 08:12 and 08:13, and a change takes 60 s more than the walk
+    let to_the_other_platform = "1,B,C,2,1,,30\n2,B,C,5,1,,90";
+    assert_eq!(
+        first(journeys(15_000.0, to_the_other_platform)),
+        (
+            "08:00:00 to 08:22:00, 2 rides".to_string(),
+            "08:00:00 to 08:23:00, 2 rides".to_string()
+        )
+    );
+    for steps in ["2", "4"] {
+        let only_steps = format!("1,B,C,{steps},1,,30\n2,B,X,{steps},1,,30");
+        assert!(journeys(15_000.0, &only_steps).1.is_err());
+        assert!(journeys(5_500.0, &only_steps).1.is_err());
+    }
+}
+
+#[test]
+fn an_elevator_in_one_direction_is_not_used_in_the_other_when_stairs_are_listed() {
+    let mut feed = feed_with_an_accessible_station(["1", "", ""], "1,X,B,2,1,,30\n2,X,B,5,0,,90");
+    feed.add_trip("3", &[("B", "09:00:00"), ("E", "09:20:00")]);
+    set_accessible_trips(
+        &mut feed,
+        &[("1", "1"), ("2", "1"), ("2", "1"), ("2", "1"), ("3", "1")],
+    );
+    let network = load(&[&feed]).unwrap();
+
+    let into_the_station = plan_in_wheelchair(&network, 5_500.0, 15_000.0, "2026-12-22T08:30");
+    assert_eq!(
+        into_the_station,
+        Ok(vec!["08:58:30 to 09:20:00, 1 rides".to_string()])
+    );
+    assert!(plan_in_wheelchair(&network, 0.0, 5_500.0, "2026-12-22T07:55").is_err());
+    let left_out = network.left_out_for_wheelchair();
+    assert_eq!(left_out.accessible_stops_without_step_free_way, 1);
+}
+
+#[test]
+fn a_wheelchair_does_not_use_steps_in_the_street() {
+    let mut feed = feed_without_trips();
+    feed.add_trip("1", &[("A", "08:00:00"), ("B", "08:10:00")]);
+    set_accessible_stops(&mut feed, ["1"; 5]);
+    set_accessible_trips(&mut feed, &[("1", "1")]);
+    let directory = tempfile::tempdir().unwrap();
+    let path = feed.write_zip(directory.path(), "feed.zip");
+    let mut with_steps = straight_road();
+    for edge in &mut with_steps.edges {
+        if [edge.from.0, edge.to.0]
+            .iter()
+            .all(|junction| (10..=11).contains(junction))
+        {
+            edge.road_class = 11;
+        }
+    }
+    let graph = Graph::build(with_steps.nodes, with_steps.edges);
+    let network = TransitNetwork::load(&[path], &graph).unwrap();
+    let time = TripTime::DepartAt(parse_local_time("2026-12-22T07:55").unwrap());
+
+    let past_the_steps = TripRequest {
+        from: at(0.0, 0.0),
+        to: at(5_750.0, 0.0),
+        time,
+        max_walk_s: DEFAULT_MAX_WALK_S,
+        traveller: Traveller::OnFoot,
+    };
+    let on_foot = network.plan(&graph, &past_the_steps).unwrap();
+    assert_eq!(summary(&on_foot), ["08:00:00 to 08:19:00, 1 rides"]);
+    let in_wheelchair = |to_m: f64| plan_in_wheelchair_on(&graph, &network, 0.0, to_m, time);
+    assert!(in_wheelchair(5_750.0).is_err());
+    assert_eq!(
+        in_wheelchair(4_750.0),
+        Ok(vec!["08:00:00 to 08:13:00, 1 rides".to_string()])
+    );
+}
+
+#[test]
+fn an_unknown_accessibility_value_fails_the_load() {
+    let mut feed = FeedText::standard();
+    set_accessible_stops(&mut feed, ["1", "3", "1", "1", "1"]);
+    assert_eq!(
+        load_error(&[&feed]),
+        "feed-0.zip: stops.txt line 3, invalid wheelchair_boarding '3'"
+    );
+
+    let mut feed = FeedText::standard();
+    set_accessible_trips(&mut feed, &[("1", "yes")]);
+    assert_eq!(
+        load_error(&[&feed]),
+        "feed-0.zip: trips.txt line 2, invalid wheelchair_accessible 'yes'"
+    );
+}
+
+#[test]
+fn a_wheelchair_isochrone_has_only_the_accessible_stops() {
+    let mut feed = feed_with_route_1_only();
+    set_accessible_stops(&mut feed, ["1", "", "1", "1", "1"]);
+    set_accessible_trips(&mut feed, &[("1", "1")]);
+    let network = load(&[&feed]).unwrap();
+
+    let request = TransitIsochroneRequest {
+        from: at(0.0, 0.0),
+        departure: parse_local_time("2026-12-22T08:00").unwrap(),
+        max_seconds: 1_800,
+        max_walk_s: DEFAULT_MAX_WALK_S,
+        traveller: Traveller::InWheelchair,
+    };
+    let reached = network.isochrone(&straight_road(), &request).unwrap();
+
+    assert_eq!(reached.stops_reached_by_vehicle, 1);
+    let [around_a, around_c] = polygons(&reached).try_into().unwrap();
+    assert_strip(&around_a, 0.0, 1_000.0);
+    assert_strip(&around_c, 9_500.0, 10_500.0);
 }

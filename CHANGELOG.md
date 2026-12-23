@@ -4,6 +4,13 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- 2026-12-22: `GET /transit/plan` and `GET /transit/isochrone` take `wheelchair=true` for step-free
+  trips. Only trips and stops marked accessible are used, and walks leave out steps, stairs and
+  escalators. What a feed has no information for is left out and counted in
+  `left_out_for_wheelchair`, also in `GET /transit/feeds`.
+- 2026-12-22: a `wheelchair_boarding` or `wheelchair_accessible` value other than empty, 0, 1 or 2
+  fails the feed load with its line.
+
 ## [0.4.0] - 2026-12-22
 
 - 2026-12-22: each route step has a `location`, the `[lat, lon]` where it starts, in `GET /route`

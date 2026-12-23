@@ -5,9 +5,9 @@ use axum::http::StatusCode;
 use axum::response::Json;
 use itinera_graph::Coord;
 use itinera_transit::{
-    DEFAULT_MAX_WALK_S, Feed, Journey, Leg, NamedPlace, RideLeg, TransitError,
-    TransitIsochroneRequest, TransitNetwork, TripRequest, TripTime, WalkLeg,
-    local_time_with_offset, parse_local_time,
+    DEFAULT_MAX_WALK_S, Feed, Journey, LeftOutForWheelchair, Leg, NamedPlace, RideLeg,
+    TransitError, TransitIsochroneRequest, TransitNetwork, Traveller, TripRequest, TripTime,
+    WalkLeg, local_time_with_offset, parse_local_time,
 };
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,8 @@ pub(crate) struct PlanQuery {
     window_minutes: Option<u32>,
     arrival: Option<String>,
     max_walk_s: Option<u32>,
+    #[serde(default)]
+    wheelchair: bool,
 }
 
 impl PlanQuery {
@@ -51,6 +53,8 @@ pub(crate) struct TransitIsochroneQuery {
     departure: String,
     max_seconds: u32,
     max_walk_s: Option<u32>,
+    #[serde(default)]
+    wheelchair: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +62,8 @@ pub(crate) struct TransitIsochroneResponse {
     reachable_stops: usize,
     reachable_nodes: usize,
     areas: Vec<Vec<Vec<[f64; 2]>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_out_for_wheelchair: Option<LeftOutResponse>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -80,6 +86,15 @@ struct FeedResponse {
     trips: usize,
     skipped_rows: SkippedRows,
     stops_outside_road_network: usize,
+    left_out_for_wheelchair: LeftOutResponse,
+}
+
+#[derive(Debug, Serialize)]
+struct LeftOutResponse {
+    trips_without_information: usize,
+    stops_without_information: usize,
+    entrances_without_information: usize,
+    accessible_stops_without_step_free_way: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -92,6 +107,8 @@ struct SkippedRows {
 #[derive(Debug, Serialize)]
 pub(crate) struct PlanResponse {
     journeys: Vec<JourneyResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_out_for_wheelchair: Option<LeftOutResponse>,
 }
 
 #[derive(Debug, Serialize)]
@@ -200,7 +217,9 @@ pub(crate) async fn transit_plan(
         to: parse_coord(&params.to).map_err(bad_request)?,
         time: params.time().map_err(bad_request)?,
         max_walk_s: params.max_walk_s.unwrap_or(DEFAULT_MAX_WALK_S),
+        traveller: traveller(params.wheelchair),
     };
+    let left_out_for_wheelchair = left_out(&network, request.traveller);
 
     let graph = state.graph.clone();
     let journeys = run_with_permit(&state.routing_permits, move || {
@@ -210,6 +229,7 @@ pub(crate) async fn transit_plan(
 
     Ok(Json(PlanResponse {
         journeys: journeys.iter().map(JourneyResponse::from).collect(),
+        left_out_for_wheelchair,
     }))
 }
 
@@ -224,7 +244,9 @@ pub(crate) async fn transit_isochrone(
         departure: parse_local_time(&params.departure).map_err(bad_request)?,
         max_seconds: params.max_seconds,
         max_walk_s: params.max_walk_s.unwrap_or(DEFAULT_MAX_WALK_S),
+        traveller: traveller(params.wheelchair),
     };
+    let left_out_for_wheelchair = left_out(&network, request.traveller);
 
     let graph = state.graph.clone();
     let isochrone = run_with_permit(&state.routing_permits, move || {
@@ -241,14 +263,28 @@ pub(crate) async fn transit_isochrone(
             .iter()
             .map(|rings| rings.iter().map(|ring| positions(ring)).collect())
             .collect(),
+        left_out_for_wheelchair,
     }))
+}
+
+fn traveller(wheelchair: bool) -> Traveller {
+    if wheelchair {
+        Traveller::InWheelchair
+    } else {
+        Traveller::OnFoot
+    }
+}
+
+fn left_out(network: &TransitNetwork, traveller: Traveller) -> Option<LeftOutResponse> {
+    (traveller == Traveller::InWheelchair).then(|| network.left_out_for_wheelchair().into())
 }
 
 fn refusal(error: TransitError) -> Failure {
     let status = match error {
         TransitError::NoJourney
         | TransitError::NoJourneyInWindow { .. }
-        | TransitError::NoJourneyBeforeArrival => StatusCode::NOT_FOUND,
+        | TransitError::NoJourneyBeforeArrival
+        | TransitError::NoWheelchairJourney { .. } => StatusCode::NOT_FOUND,
         TransitError::OutsideRoadNetwork(_)
         | TransitError::WalkTooLong { .. }
         | TransitError::WindowOutOfRange { .. }
@@ -306,6 +342,18 @@ impl From<&Feed> for FeedResponse {
                 route_or_trip_transfer: feed.skipped_route_or_trip_transfers,
             },
             stops_outside_road_network: feed.stops_outside_road_network,
+            left_out_for_wheelchair: feed.left_out_for_wheelchair.into(),
+        }
+    }
+}
+
+impl From<LeftOutForWheelchair> for LeftOutResponse {
+    fn from(left_out: LeftOutForWheelchair) -> Self {
+        Self {
+            trips_without_information: left_out.trips_without_information,
+            stops_without_information: left_out.stops_without_information,
+            entrances_without_information: left_out.entrances_without_information,
+            accessible_stops_without_step_free_way: left_out.accessible_stops_without_step_free_way,
         }
     }
 }

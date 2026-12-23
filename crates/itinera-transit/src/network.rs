@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use itinera_core::{ReachedAreas, reached_areas};
-use itinera_graph::{Coord, Graph, SpeedProfile};
+use itinera_graph::{Coord, Graph};
 use jiff::ToSpan;
 use jiff::civil::{Date, DateTime};
 
@@ -13,8 +13,9 @@ use crate::error::{FeedError, TransitError};
 use crate::feed::read_feeds;
 use crate::journey::{Journey, JourneyBuilder};
 use crate::raptor::{Ends, FastestRides, Search};
-use crate::stop_walks::{Changes, Place, StopWalks, direct_walk_s};
-use crate::timetable::{Feed, StopPattern, Timetable};
+use crate::stop_walks::{Place, StopWalks, direct_walk_s};
+use crate::timetable::{Feed, LeftOutForWheelchair, StopPattern, Timetable};
+use crate::traveller::Traveller;
 
 pub const DEFAULT_MAX_WALK_S: u32 = 900;
 const LONGEST_MAX_WALK_S: u32 = 1800;
@@ -28,6 +29,7 @@ pub struct TripRequest {
     pub to: Coord,
     pub time: TripTime,
     pub max_walk_s: u32,
+    pub traveller: Traveller,
 }
 
 pub struct TransitIsochroneRequest {
@@ -35,6 +37,7 @@ pub struct TransitIsochroneRequest {
     pub departure: DateTime,
     pub max_seconds: u32,
     pub max_walk_s: u32,
+    pub traveller: Traveller,
 }
 
 pub struct TransitIsochrone {
@@ -61,15 +64,16 @@ impl TripTime {
 
 struct CachedDay {
     date: Date,
+    traveller: Traveller,
     timetable: OnceLock<DayTimetable>,
     mirrored: OnceLock<DayTimetable>,
 }
 
 pub struct TransitNetwork {
     pub(crate) timetable: Timetable,
-    pub(crate) walks: StopWalks,
-    pub(crate) mirrored_patterns: Vec<StopPattern>,
-    pub(crate) mirrored_changes: Changes,
+    walks: StopWalks,
+    walks_in_wheelchair: OnceLock<StopWalks>,
+    mirrored_patterns: Vec<StopPattern>,
     days: Mutex<VecDeque<Arc<CachedDay>>>,
 }
 
@@ -87,16 +91,17 @@ pub fn parse_local_time(text: &str) -> Result<DateTime, String> {
 impl TransitNetwork {
     pub fn load(paths: &[PathBuf], graph: &Graph) -> Result<Self, FeedError> {
         let mut timetable = read_feeds(paths)?;
-        let walks = StopWalks::build(&mut timetable, graph)?;
+        let walks = StopWalks::build(&timetable, graph, Traveller::OnFoot);
+        count_stops_outside_road_network(&mut timetable, &walks)?;
         Ok(Self {
             mirrored_patterns: timetable
                 .patterns
                 .iter()
                 .map(StopPattern::mirrored)
                 .collect(),
-            mirrored_changes: walks.changes.mirrored(),
             timetable,
             walks,
+            walks_in_wheelchair: OnceLock::new(),
             days: Mutex::new(VecDeque::new()),
         })
     }
@@ -114,6 +119,23 @@ impl TransitNetwork {
             .expect("read_feeds looks the time zone up by name")
     }
 
+    #[must_use]
+    pub fn left_out_for_wheelchair(&self) -> LeftOutForWheelchair {
+        self.feeds()
+            .iter()
+            .map(|feed| feed.left_out_for_wheelchair)
+            .fold(LeftOutForWheelchair::default(), |sum, feed| sum + feed)
+    }
+
+    pub(crate) fn walks_of(&self, graph: &Graph, traveller: Traveller) -> &StopWalks {
+        match traveller {
+            Traveller::OnFoot => &self.walks,
+            Traveller::InWheelchair => self
+                .walks_in_wheelchair
+                .get_or_init(|| StopWalks::build(&self.timetable, graph, traveller)),
+        }
+    }
+
     pub fn isochrone(
         &self,
         graph: &Graph,
@@ -126,15 +148,16 @@ impl TransitNetwork {
                 limit: LONGEST_ISOCHRONE_S,
             });
         }
-        let origin =
-            Place::snap(graph, "origin", request.from).map_err(TransitError::OutsideRoadNetwork)?;
+        let walks = self.walks_of(graph, request.traveller);
+        let origin = Place::snap(graph, "origin", request.from, &walks.profile)
+            .map_err(TransitError::OutsideRoadNetwork)?;
         let date = request.departure.date();
         self.check_service_dates(date)?;
 
-        let cached_day = self.day(date);
+        let cached_day = self.day(date, request.traveller);
         let day = cached_day
             .timetable
-            .get_or_init(|| DayTimetable::build(&self.timetable, date));
+            .get_or_init(|| DayTimetable::build(&self.timetable, date, request.traveller));
         let departure_s = seconds_between(
             day.start,
             timestamp(&self.timetable.time_zone, request.departure),
@@ -143,14 +166,16 @@ impl TransitNetwork {
         let search = Search {
             patterns: &self.timetable.patterns,
             day,
-            changes: &self.walks.changes,
+            changes: &walks.changes,
         };
-        let access = self
-            .walks
-            .walks_to_stops(graph, &origin, request.max_walk_s);
+        let access = walks.walks_to_stops(graph, &origin, request.max_walk_s);
         let walk_left_s: HashMap<u32, u32> = search
             .earliest_arrivals(&access, departure_s, latest_s)
             .into_iter()
+            .filter(|reached| {
+                let stop = &self.timetable.stops[reached.stop as usize];
+                request.traveller.can_use(stop.wheelchair_access)
+            })
             .map(|reached| {
                 let left_s = (latest_s - reached.arrival_s).cast_unsigned();
                 (reached.stop, left_s.min(request.max_walk_s))
@@ -160,11 +185,11 @@ impl TransitNetwork {
         let from_the_origin =
             origin.walk_start(f64::from(request.max_seconds.min(request.max_walk_s)));
         let starts: Vec<_> = std::iter::once(from_the_origin)
-            .chain(self.walks.walk_starts_at_doors(&walk_left_s))
+            .chain(walks.walk_starts_at_doors(&walk_left_s))
             .collect();
         Ok(TransitIsochrone {
             stops_reached_by_vehicle: walk_left_s.len(),
-            on_foot: reached_areas(graph, &starts, &SpeedProfile::pedestrian()),
+            on_foot: reached_areas(graph, &starts, &walks.profile),
         })
     }
 
@@ -178,8 +203,10 @@ impl TransitNetwork {
                 limit: LONGEST_WINDOW_MINUTES,
             });
         }
+        let walks = self.walks_of(graph, request.traveller);
         let snap = |label: &str, coord: Coord| {
-            Place::snap(graph, label, coord).map_err(TransitError::OutsideRoadNetwork)
+            Place::snap(graph, label, coord, &walks.profile)
+                .map_err(TransitError::OutsideRoadNetwork)
         };
         let origin = snap("origin", request.from)?;
         let destination = snap("destination", request.to)?;
@@ -190,28 +217,30 @@ impl TransitNetwork {
             TripTime::DepartAt(_) | TripTime::DepartWithin { .. } => local_time.date(),
             TripTime::ArriveBy(_) => local_time.date().saturating_sub(1.day()),
         };
-        let cached_day = self.day(first_date);
+        let cached_day = self.day(first_date, request.traveller);
         let day = cached_day
             .timetable
-            .get_or_init(|| DayTimetable::build(&self.timetable, first_date));
+            .get_or_init(|| DayTimetable::build(&self.timetable, first_date, request.traveller));
         // times skipped when clocks go forward move into the next hour, which is still this date
         let time_s = seconds_between(day.start, timestamp(&self.timetable.time_zone, local_time));
 
-        let access = self
-            .walks
-            .walks_to_stops(graph, &origin, request.max_walk_s);
-        let egress = self
-            .walks
-            .walks_from_stops(graph, &destination, request.max_walk_s);
+        let access = walks.walks_to_stops(graph, &origin, request.max_walk_s);
+        let egress = walks.walks_from_stops(graph, &destination, request.max_walk_s);
         let search = Search {
             patterns: &self.timetable.patterns,
             day,
-            changes: &self.walks.changes,
+            changes: &walks.changes,
         };
         let ends = Ends {
             access: &access,
             egress: &egress,
-            direct_walk_s: direct_walk_s(graph, &origin, &destination, request.max_walk_s),
+            direct_walk_s: direct_walk_s(
+                graph,
+                &origin,
+                &destination,
+                request.max_walk_s,
+                &walks.profile,
+            ),
             departure_s: time_s,
             latest_arrival_s: time_s + SECONDS_PER_DAY,
         };
@@ -227,7 +256,7 @@ impl TransitNetwork {
                 let mirrored = Search {
                     patterns: &self.mirrored_patterns,
                     day: mirrored_day,
-                    changes: &self.mirrored_changes,
+                    changes: &walks.mirrored_changes,
                 };
                 rides_arriving_by(time_s, &search, &mirrored, &ends)
             }
@@ -235,7 +264,7 @@ impl TransitNetwork {
 
         let builder = JourneyBuilder {
             timetable: &self.timetable,
-            walks: &self.walks,
+            walks,
             search,
             graph,
             origin: &origin,
@@ -265,12 +294,19 @@ impl TransitNetwork {
             }
         }
         if journeys.is_empty() {
-            return Err(match request.time {
+            let reason = match request.time {
                 TripTime::DepartAt(_) => TransitError::NoJourney,
                 TripTime::DepartWithin { minutes, .. } => {
                     TransitError::NoJourneyInWindow { minutes }
                 }
                 TripTime::ArriveBy(_) => TransitError::NoJourneyBeforeArrival,
+            };
+            return Err(match request.traveller {
+                Traveller::OnFoot => reason,
+                Traveller::InWheelchair => TransitError::NoWheelchairJourney {
+                    reason: Box::new(reason),
+                    left_out: self.left_out_for_wheelchair(),
+                },
             });
         }
         Ok(journeys)
@@ -294,14 +330,17 @@ impl TransitNetwork {
         })
     }
 
-    fn day(&self, date: Date) -> Arc<CachedDay> {
+    fn day(&self, date: Date, traveller: Traveller) -> Arc<CachedDay> {
         let mut days = self.days.lock().expect("no code panics with this lock");
-        let cached = days.iter().position(|day| day.date == date);
+        let cached = days
+            .iter()
+            .position(|day| day.date == date && day.traveller == traveller);
         let day = cached
             .and_then(|position| days.remove(position))
             .unwrap_or_else(|| {
                 Arc::new(CachedDay {
                     date,
+                    traveller,
                     timetable: OnceLock::new(),
                     mirrored: OnceLock::new(),
                 })
@@ -310,6 +349,26 @@ impl TransitNetwork {
         days.truncate(DAYS_IN_CACHE);
         day
     }
+}
+
+fn count_stops_outside_road_network(
+    timetable: &mut Timetable,
+    walks: &StopWalks,
+) -> Result<(), FeedError> {
+    let with_a_door = walks.stops_with_a_door();
+    for (stop_index, stop) in (0..).zip(&timetable.stops) {
+        if !with_a_door.contains(&stop_index) {
+            timetable.feeds[stop.feed].stops_outside_road_network += 1;
+        }
+    }
+    for feed in &timetable.feeds {
+        if feed.stops_outside_road_network == feed.stops {
+            return Err(FeedError::OutsideRoadNetwork {
+                feed: feed.file.clone(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn check_max_walk(max_walk_s: u32) -> Result<(), TransitError> {

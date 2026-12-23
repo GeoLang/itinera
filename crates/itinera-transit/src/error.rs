@@ -1,6 +1,8 @@
 use jiff::civil::Date;
 use thiserror::Error;
 
+use crate::timetable::LeftOutForWheelchair;
+
 #[derive(Debug, Error)]
 pub enum FeedError {
     #[error("{feed}: cannot be opened, {source}")]
@@ -98,4 +100,10 @@ pub enum TransitError {
 
     #[error("no trip found in the 24 hours before the arrival")]
     NoJourneyBeforeArrival,
+
+    #[error("for a wheelchair, {reason}. These are left out: {left_out}")]
+    NoWheelchairJourney {
+        reason: Box<TransitError>,
+        left_out: LeftOutForWheelchair,
+    },
 }

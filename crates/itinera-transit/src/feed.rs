@@ -12,8 +12,8 @@ use crate::error::FeedError;
 use crate::feed_table::{Column, FeedArchive, Row};
 use crate::station::read_station_walks;
 use crate::timetable::{
-    Calendar, Feed, PatternStop, Route, Service, Shape, Stop, StopPattern, StopTime, StreetAccess,
-    Timetable, Transfer, TransferRule, Trip,
+    Calendar, Feed, LeftOutForWheelchair, PatternStop, Route, Service, Shape, Stop, StopPattern,
+    StopTime, StreetAccess, Timetable, Transfer, TransferRule, Trip, WheelchairAccess,
 };
 
 struct Agency {
@@ -155,6 +155,12 @@ fn index_u32(index: usize) -> u32 {
     u32::try_from(index).expect("a feed has fewer than 2^32 rows")
 }
 
+fn count_unknown(values: impl Iterator<Item = WheelchairAccess>) -> usize {
+    values
+        .filter(|&access| access == WheelchairAccess::Unknown)
+        .count()
+}
+
 fn read_feed(
     archive: &mut FeedArchive,
     agencies: Vec<Agency>,
@@ -169,8 +175,22 @@ fn read_feed(
     let first_stop = timetable.stops.len();
     let skipped = read_stop_times(archive, &trips, &frequencies, &mut places, timetable)?;
     let skipped_route_or_trip_transfers = read_transfers(archive, &places, timetable)?;
-    read_station_walks(archive, &places, timetable)?;
+    let accessible_stops_without_step_free_way = read_station_walks(archive, &places, timetable)?;
     let info = read_feed_info(archive)?;
+    let trips_access = trips.rows.iter().map(|trip| trip.wheelchair_access);
+    let stops_access = timetable.stops[first_stop..]
+        .iter()
+        .map(|stop| stop.wheelchair_access);
+    let entrances_access = places
+        .entrances
+        .iter()
+        .map(|entrance| entrance.wheelchair_access);
+    let left_out_for_wheelchair = LeftOutForWheelchair {
+        trips_without_information: count_unknown(trips_access),
+        stops_without_information: count_unknown(stops_access),
+        entrances_without_information: count_unknown(entrances_access),
+        accessible_stops_without_step_free_way,
+    };
 
     timetable.feeds.push(Feed {
         file: archive.feed.clone(),
@@ -186,6 +206,7 @@ fn read_feed(
         skipped_pickup_window_rows: skipped.pickup_window_rows,
         skipped_route_or_trip_transfers,
         stops_outside_road_network: 0,
+        left_out_for_wheelchair,
     });
     Ok(())
 }
@@ -195,6 +216,7 @@ pub(crate) struct Platform {
     pub coord: Coord,
     pub station: Option<u32>,
     pub stop_access: Option<StopAccess>,
+    pub wheelchair_access: WheelchairAccess,
     pub stop: Option<u32>,
 }
 
@@ -207,6 +229,7 @@ pub(crate) enum StopAccess {
 pub(crate) struct StationEntrance {
     pub coord: Coord,
     pub station: u32,
+    pub wheelchair_access: WheelchairAccess,
 }
 
 #[derive(Clone, Copy)]
@@ -231,6 +254,15 @@ const STATION: u8 = 1;
 const ENTRANCE: u8 = 2;
 const BOARDING_AREA: u8 = 4;
 
+fn wheelchair_access(row: &Row, column: Column) -> Result<WheelchairAccess, FeedError> {
+    match row.optional_text(column) {
+        None | Some("0") => Ok(WheelchairAccess::Unknown),
+        Some("1") => Ok(WheelchairAccess::Possible),
+        Some("2") => Ok(WheelchairAccess::NotPossible),
+        Some(_) => Err(row.invalid(column)),
+    }
+}
+
 fn read_places(archive: &mut FeedArchive, timetable: &mut Timetable) -> Result<Places, FeedError> {
     let table = archive.table("stops.txt")?;
     let stop_id = table.column("stop_id")?;
@@ -238,7 +270,9 @@ fn read_places(archive: &mut FeedArchive, timetable: &mut Timetable) -> Result<P
     let stop_lat = table.column("stop_lat")?;
     let stop_lon = table.column("stop_lon")?;
     let location_type = table.optional_column("location_type");
+    let wheelchair_boarding = table.optional_column("wheelchair_boarding");
     let mut station_ids = Ids::new(stop_id);
+    let mut access_of_station: HashMap<u32, WheelchairAccess> = HashMap::new();
     let kind_of = |row: &Row| -> Result<u8, FeedError> {
         match row.optional_number(location_type)? {
             Some(kind) if kind > BOARDING_AREA => Err(row.invalid(location_type)),
@@ -254,10 +288,22 @@ fn read_places(archive: &mut FeedArchive, timetable: &mut Timetable) -> Result<P
     table.for_each_row(|row| {
         if kind_of(row)? == STATION {
             station_ids.insert(row, timetable.station_count)?;
+            access_of_station.insert(
+                index_u32(timetable.station_count),
+                wheelchair_access(row, wheelchair_boarding)?,
+            );
             timetable.station_count += 1;
         }
         Ok(())
     })?;
+
+    let access_of = |row: &Row, station: Option<u32>| -> Result<WheelchairAccess, FeedError> {
+        let access = wheelchair_access(row, wheelchair_boarding)?;
+        Ok(match (access, station) {
+            (WheelchairAccess::Unknown, Some(station)) => access_of_station[&station],
+            _ => access,
+        })
+    };
 
     let table = archive.table("stops.txt")?;
     let parent_station = table.optional_column("parent_station");
@@ -269,16 +315,18 @@ fn read_places(archive: &mut FeedArchive, timetable: &mut Timetable) -> Result<P
             return Ok(());
         }
         platform_ids.insert(row, platforms.len())?;
+        let station = station_ids.find_optional(row, parent_station)?;
         platforms.push(Platform {
             name: row.optional_text(stop_name).map(str::to_string),
             coord: coord_of(row)?,
-            station: station_ids.find_optional(row, parent_station)?,
+            station,
             stop_access: match row.optional_text(stop_access) {
                 None => None,
                 Some("0") => Some(StopAccess::ThroughEntrances),
                 Some("1") => Some(StopAccess::FromTheStreet),
                 Some(_) => return Err(row.invalid(stop_access)),
             },
+            wheelchair_access: access_of(row, station)?,
             stop: None,
         });
         Ok(())
@@ -303,9 +351,11 @@ fn read_places(archive: &mut FeedArchive, timetable: &mut Timetable) -> Result<P
             ENTRANCE => {
                 station_point_ids.insert(row, station_points.len())?;
                 station_points.push(StationPoint::Entrance(entrances.len()));
+                let station = station_ids.find(row, parent_station)?;
                 entrances.push(StationEntrance {
                     coord: coord_of(row)?,
-                    station: station_ids.find(row, parent_station)?,
+                    station,
+                    wheelchair_access: access_of(row, Some(station))?,
                 });
             }
             _ => {
@@ -522,6 +572,7 @@ struct TripRow {
     service: u32,
     shape: Option<u32>,
     headsign: Option<Arc<str>>,
+    wheelchair_access: WheelchairAccess,
 }
 
 struct FeedTrips {
@@ -541,6 +592,7 @@ fn read_trips(
     let service_id = table.column("service_id")?;
     let shape_id = table.optional_column("shape_id");
     let trip_headsign = table.optional_column("trip_headsign");
+    let wheelchair_accessible = table.optional_column("wheelchair_accessible");
     let mut rows = Vec::new();
     let mut headsigns: HashSet<Arc<str>> = HashSet::new();
     table.for_each_row(|row| {
@@ -557,6 +609,7 @@ fn read_trips(
             service: services.find(row, service_id)?,
             shape: shapes.find_optional(row, shape_id)?,
             headsign,
+            wheelchair_access: wheelchair_access(row, wheelchair_accessible)?,
         });
         Ok(())
     })?;
@@ -676,6 +729,7 @@ fn read_stop_times(
                     coord: platform.coord,
                     station: platform.station,
                     street_access: StreetAccess::NotInTheFeed,
+                    wheelchair_access: platform.wheelchair_access,
                 });
                 platform.stop = Some(stop);
                 stop
@@ -744,6 +798,7 @@ fn read_stop_times(
                 first_stop_time,
                 shift_s,
                 headway_s,
+                wheelchair_access: trip.wheelchair_access,
             });
         };
         let Some(frequencies) = frequencies.get(&trip_index) else {

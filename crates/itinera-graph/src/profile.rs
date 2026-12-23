@@ -61,6 +61,8 @@ pub struct MotorTiming {
     pub intersection_s: f64,
 }
 
+const STEPS_CLASS: usize = 11;
+
 impl SpeedProfile {
     /// Default car speed profile.
     #[must_use]
@@ -136,6 +138,13 @@ impl SpeedProfile {
             ],
             motor: None,
         }
+    }
+
+    #[must_use]
+    pub fn pedestrian_without_steps() -> Self {
+        let mut pedestrian = Self::pedestrian();
+        pedestrian.speeds_kmh[STEPS_CLASS] = 0.0;
+        pedestrian
     }
 
     /// Default truck speed profile.

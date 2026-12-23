@@ -2,6 +2,7 @@
 mod fixture;
 
 use std::path::Path;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -38,6 +39,13 @@ async fn state_with_feeds(directory: &Path) -> AppState {
     }
     state
 }
+
+static NOTHING_KNOWN: LazyLock<Value> = LazyLock::new(|| {
+    json!({
+        "trips_without_information": 8, "stops_without_information": 5,
+        "entrances_without_information": 0, "accessible_stops_without_step_free_way": 0
+    })
+});
 
 fn plan_uri(from_m: f64, to_m: f64, rest: &str) -> String {
     let (from, to) = (at(from_m, 0.0), at(to_m, 0.0));
@@ -104,7 +112,8 @@ async fn a_plan_has_timed_legs_with_the_route_and_the_line() {
                 "skipped_rows": {
                     "trip_under_two_stops": 0, "pickup_window": 0, "route_or_trip_transfer": 0
                 },
-                "stops_outside_road_network": 0
+                "stops_outside_road_network": 0,
+                "left_out_for_wheelchair": NOTHING_KNOWN.clone()
             }]
         })
     );
@@ -345,4 +354,36 @@ Equator Transit,https://example.com,en,v2",
     FeedText::standard().write_zip(directory.path(), "equator.zip");
     let feeds = feeds_when(&state, |feeds| feeds["feeds"][0]["version"] == "v1").await;
     assert_eq!(feeds["load_error"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_wheelchair_answer_has_the_counts_of_what_is_left_out() {
+    let directory = tempfile::tempdir().unwrap();
+    FeedText::standard().write_zip(directory.path(), "equator.zip");
+    let state = state_with_feeds(directory.path()).await;
+    let plan = async |to_m: f64, wheelchair: &str| {
+        let rest = format!("&departure=2026-12-22T08:00{wheelchair}");
+        get(&state, &plan_uri(0.0, to_m, &rest)).await
+    };
+
+    let (status, body) = plan(15_000.0, "&wheelchair=true").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert!(body.to_string().contains("for 8 trips, 5 stops"), "{body}");
+    let (status, body) = plan(1_000.0, "&wheelchair=true").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["journeys"][0]["rides"], 0);
+    assert_eq!(body["left_out_for_wheelchair"], *NOTHING_KNOWN);
+    for not_asked in ["", "&wheelchair=false"] {
+        let (status, body) = plan(15_000.0, not_asked).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body.get("left_out_for_wheelchair"), None);
+    }
+
+    let uri = "/transit/isochrone?lat=0&lon=0&departure=2026-12-22T08:00&max_seconds=1800";
+    let (_, on_foot) = get(&state, uri).await;
+    assert_eq!(on_foot["reachable_stops"], 2);
+    assert_eq!(on_foot.get("left_out_for_wheelchair"), None);
+    let (_, in_wheelchair) = get(&state, &format!("{uri}&wheelchair=true")).await;
+    assert_eq!(in_wheelchair["reachable_stops"], 0);
+    assert_eq!(in_wheelchair["left_out_for_wheelchair"], *NOTHING_KNOWN);
 }

@@ -295,6 +295,7 @@ dependencies:
 | `src/timetable.rs` | `Timetable`: feeds, stops, routes, trips, times, shapes, services, transfers |
 | `src/day_timetable.rs` | `DayTimetable`: lines, times, lines at each stop |
 | `src/station.rs` | walks inside stations, from `pathways.txt` |
+| `src/traveller.rs` | `Traveller`: on foot or in a wheelchair, with the stops, trips and walks each can use |
 | `src/stop_walks.rs` | `StopWalks`: snapped stops and entrances, and the walks between stops |
 | `src/raptor.rs` | `Search::fastest_rides` |
 | `src/ride_line.rs` | the part of a shape between two stops |
@@ -344,7 +345,11 @@ returns an empty list.
     "service_start": "2026-12-20", "service_end": "2027-01-02",
     "stops": 9330, "routes": 224, "trips": 198967,
     "skipped_rows": {"trip_under_two_stops": 57, "pickup_window": 0, "route_or_trip_transfer": 0},
-    "stops_outside_road_network": 0
+    "stops_outside_road_network": 0,
+    "left_out_for_wheelchair": {
+      "trips_without_information": 0, "stops_without_information": 0,
+      "entrances_without_information": 0, "accessible_stops_without_step_free_way": 70
+    }
   }]
 }
 ```
@@ -392,7 +397,7 @@ the closest points in stop order. Without a shape it is straight lines between
 stops. No journey is a 404, as for `/route`.
 
 `GET /transit/isochrone` (phase 3) takes `lat`, `lon`, `departure`, `max_seconds`
-(at most 7200) and `max_walk_s`:
+(at most 7200), `max_walk_s` and `wheelchair`:
 
 ```json
 {"reachable_stops": 412, "reachable_nodes": 18230, "areas": [[[[43.65, -79.38]]]]}
@@ -433,8 +438,23 @@ after the outer ring.
 ## Phase 4: step-free trips and footways
 
 - `wheelchair=true` keeps trips with `wheelchair_accessible` 1 and stops with
-  `wheelchair_boarding` 1. An empty value at a platform is taken from its station,
-  as the reference defines.
+  `wheelchair_boarding` 1. An empty value at a platform or an entrance is taken from its
+  station, as the reference defines, and an entrance needs a 1 too. A stop without a 1
+  can be ridden through. The mark on generic nodes is not used, since the reference
+  gives it no meaning there.
+- An empty value or 0 means no information, and is left out like a 2. The answer has
+  `left_out_for_wheelchair` with the number of trips, stops and entrances without
+  information. With no step-free trip the 404 message has them. The Monaco feed has no
+  value for any trip, so it gives walks only.
+- In Toronto 70 of the 302 accessible platforms with pathways have no step-free way to
+  the street in `pathways.txt`, for example both at
+  Queen's Park, which has no elevator in the file. They are not reached from the street with
+  `wheelchair=true`, and are counted in `accessible_stops_without_step_free_way`.
+- Stairs listed in one direction and an elevator only in the other give no step-free
+  way in the first direction.
+- The step-free walks between stops are computed on the first request with
+  `wheelchair=true`, so a server without such requests needs no memory for them. A
+  `DayTimetable` with only the accessible trips counts as one of the four cached dates.
 - `pathways.txt` gives the walk between platforms, and from an entrance to a
   platform. A step-free trip leaves out stairs and escalators, modes 2 and 4. In
   Toronto 561 of 4,130 rows have no `traversal_time`. Those use `length` at walking
@@ -558,7 +578,8 @@ Phase 4:
 
 - [x] Footways and steps in the OSM import, the profiles and the graph format.
 - [x] `pathways.txt`, entrances and `stop_access`, without the step-free part.
-- [ ] `wheelchair` in the API, the panel and the tool.
+- [x] `wheelchair` in the API.
+- [ ] `wheelchair` in the panel and the tool.
 
 Phase 5:
 
@@ -700,21 +721,26 @@ Phase 3:
 
 Phase 4:
 
-- [ ] `wheelchair=true` skips the 08:00 trip when only the 08:10 one is accessible,
+- [x] `wheelchair=true` skips the 08:00 trip when only the 08:10 one is accessible,
       and gives nothing when the feed has no accessibility values.
-- [ ] A platform with an empty value takes its station's value.
+- [x] A platform with an empty value takes its station's value.
 - [x] A platform with pathways is reached through its entrance, with the time of each
       direction, and one with `stop_access` 1 is not. A row with an unknown `stop_id` or
       `pathway_mode` fails the load with its line.
 - [x] 100 m without a time are 72 s, and a walk with a part without a time or a length
       takes at least the straight line.
-- [ ] A station with stairs of 30 s and an elevator of 90 s gives 30 s, and 90 s with
+- [x] A station with stairs of 30 s and an elevator of 90 s gives 30 s, and 90 s with
       `wheelchair=true`.
 - [x] A footway of 100 m between two roads is used by pedestrians and not by cars.
 - [x] A subway platform without pathways is 120 s from the street, or from the entrance.
 - [x] In Toronto, 79 of 81 car and truck routes have the same time with footways in the graph.
       The other two are 6 and 8 s shorter.
-- [ ] `steps` are left out with `wheelchair=true`.
+- [x] `steps` are left out with `wheelchair=true`.
+- [x] In Toronto 1,000 stop pairs and 1,000 pairs of points have the same `wheelchair=true`
+      journeys from RAPTOR and the connection scan, and every ride starts and ends at a stop that
+      `stops.txt` marks accessible.
+- [x] 1,000 Toronto plans with `wheelchair=true` have a median of 4.4 to 5.1 ms, as without it. The
+      first one takes 0.4 s, and the walks and the timetable add 39 MB.
 
 Phase 5:
 

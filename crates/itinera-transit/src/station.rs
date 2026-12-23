@@ -7,15 +7,18 @@ use crate::error::FeedError;
 use crate::feed::{Places, StationPoint, StopAccess};
 use crate::feed_table::FeedArchive;
 use crate::stop_walks::{station_walk_without_pathways_s, walking_s};
-use crate::timetable::{Entrance, StationWalk, StopBehindDoor, StreetAccess, Timetable};
+use crate::timetable::{
+    Entrance, StationWalk, StationWalkTime, StopBehindEntrance, StreetAccess, Timetable,
+};
+use crate::traveller::Traveller;
 
-type SecondsBetween = BTreeMap<(usize, usize), u32>;
+type TimeBetween = BTreeMap<(usize, usize), StationWalkTime>;
 
 pub(crate) fn read_station_walks(
     archive: &mut FeedArchive,
     places: &Places,
     timetable: &mut Timetable,
-) -> Result<(), FeedError> {
+) -> Result<usize, FeedError> {
     let pathways = read_pathways(archive, places)?;
     let walks = walks_between(&pathways, |point| match places.station_points[point] {
         StationPoint::Platform(platform) => {
@@ -26,8 +29,10 @@ pub(crate) fn read_station_walks(
         StationPoint::Node => None,
     });
 
-    let mut behind_entrance: Vec<Vec<StopBehindDoor>> = vec![Vec::new(); places.entrances.len()];
-    for (&(from, to), &walk_s) in &walks {
+    let first_entrance = timetable.entrances.len();
+    let mut behind_entrance: Vec<Vec<StopBehindEntrance>> =
+        vec![Vec::new(); places.entrances.len()];
+    for (&(from, to), &time) in &walks {
         let StationPoint::Platform(platform) = places.station_points[to] else {
             continue;
         };
@@ -41,15 +46,15 @@ pub(crate) fn read_station_walks(
                     .stop
                     .expect("walks only start at platforms with service"),
                 to: stop,
-                walk_s,
+                time,
             }),
             StationPoint::Entrance(entrance)
                 if platform.stop_access != Some(StopAccess::FromTheStreet) =>
             {
-                behind_entrance[entrance].push(StopBehindDoor {
+                behind_entrance[entrance].push(StopBehindEntrance {
                     stop,
-                    from_street_s: walk_s,
-                    to_street_s: walks[&(to, from)],
+                    from_street: time,
+                    to_street: walks[&(to, from)],
                 });
                 timetable.stops[stop as usize].street_access = StreetAccess::ThroughEntrances;
             }
@@ -85,22 +90,24 @@ pub(crate) fn read_station_walks(
             {
                 let station = platform.station;
                 let entrances = station.and_then(|station| entrances_of_station.get(&station));
-                let behind_door_at = |door: Coord| {
-                    let walk_s = station_walk_without_pathways_s(door, platform.coord);
-                    StopBehindDoor {
+                let behind_entrance_at = |entrance: Coord| {
+                    let walk_s = station_walk_without_pathways_s(entrance, platform.coord);
+                    let time = StationWalkTime::same_without_steps(walk_s);
+                    StopBehindEntrance {
                         stop,
-                        from_street_s: walk_s,
-                        to_street_s: walk_s,
+                        from_street: time,
+                        to_street: time,
                     }
                 };
                 for &index in entrances.into_iter().flatten() {
-                    behind_entrance[index].push(behind_door_at(places.entrances[index].coord));
+                    behind_entrance[index].push(behind_entrance_at(places.entrances[index].coord));
                     *street_access = StreetAccess::ThroughEntrances;
                 }
                 if entrances.is_none() && is_subway {
                     timetable.entrances.push(Entrance {
                         coord: platform.coord,
-                        stops: vec![behind_door_at(platform.coord)],
+                        wheelchair_access: platform.wheelchair_access,
+                        stops: vec![behind_entrance_at(platform.coord)],
                     });
                     *street_access = StreetAccess::ThroughEntrances;
                 }
@@ -116,16 +123,46 @@ pub(crate) fn read_station_walks(
                 .filter(|(_, stops)| !stops.is_empty())
                 .map(|(entrance, stops)| Entrance {
                     coord: entrance.coord,
+                    wheelchair_access: entrance.wheelchair_access,
                     stops,
                 }),
         );
-    Ok(())
+
+    let (mut entered_in_wheelchair, mut left_in_wheelchair) = (HashSet::new(), HashSet::new());
+    for entrance in &timetable.entrances[first_entrance..] {
+        if !Traveller::InWheelchair.can_use(entrance.wheelchair_access) {
+            continue;
+        }
+        for behind in &entrance.stops {
+            if behind.from_street.step_free_s.is_some() {
+                entered_in_wheelchair.insert(behind.stop);
+            }
+            if behind.to_street.step_free_s.is_some() {
+                left_in_wheelchair.insert(behind.stop);
+            }
+        }
+    }
+    let accessible_stops_without_step_free_way = places
+        .platforms
+        .iter()
+        .filter(|platform| Traveller::InWheelchair.can_use(platform.wheelchair_access))
+        .filter_map(|platform| platform.stop)
+        .filter(|&stop| {
+            let is_behind_entrances =
+                timetable.stops[stop as usize].street_access == StreetAccess::ThroughEntrances;
+            let is_entered_and_left =
+                entered_in_wheelchair.contains(&stop) && left_in_wheelchair.contains(&stop);
+            is_behind_entrances && !is_entered_and_left
+        })
+        .count();
+    Ok(accessible_stops_without_step_free_way)
 }
 
 struct Pathway {
     to: usize,
     walk_s: u32,
     is_untimed: bool,
+    is_step_free: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -138,6 +175,8 @@ fn read_pathways(
     archive: &mut FeedArchive,
     places: &Places,
 ) -> Result<HashMap<usize, Vec<Pathway>>, FeedError> {
+    const STAIRS: u8 = 2;
+    const ESCALATOR: u8 = 4;
     const LAST_PATHWAY_MODE: u8 = 7;
     let mut pathways: HashMap<usize, Vec<Pathway>> = HashMap::new();
     let Some(table) = archive.optional_table("pathways.txt")? else {
@@ -152,7 +191,8 @@ fn read_pathways(
     table.for_each_row(|row| {
         let from = places.station_point_ids.find(row, from_stop_id)? as usize;
         let to = places.station_point_ids.find(row, to_stop_id)? as usize;
-        if !(1..=LAST_PATHWAY_MODE).contains(&row.number(pathway_mode)?) {
+        let mode: u8 = row.number(pathway_mode)?;
+        if !(1..=LAST_PATHWAY_MODE).contains(&mode) {
             return Err(row.invalid(pathway_mode));
         }
         let length_m = row.optional_distance(length)?;
@@ -163,6 +203,7 @@ fn read_pathways(
             to,
             walk_s: known_s.unwrap_or(0),
             is_untimed: known_s.is_none(),
+            is_step_free: !matches!(mode, STAIRS | ESCALATOR),
         };
         pathways.entry(from).or_default().push(pathway_to(to));
         match row.text(is_bidirectional)? {
@@ -178,28 +219,35 @@ fn read_pathways(
 fn walks_between(
     pathways: &HashMap<usize, Vec<Pathway>>,
     coord_of_end: impl Fn(usize) -> Option<Coord>,
-) -> SecondsBetween {
-    let mut walks = SecondsBetween::new();
+) -> TimeBetween {
+    let mut walks = TimeBetween::new();
     for &start in pathways.keys() {
         let Some(start_coord) = coord_of_end(start) else {
             continue;
         };
-        for (end, time) in times_from(pathways, start) {
+        let step_free_times = times_from(pathways, start, |pathway| pathway.is_step_free);
+        for (end, shortest) in times_from(pathways, start, |_| true) {
             let Some(end_coord) = coord_of_end(end).filter(|_| end != start) else {
                 continue;
             };
             let straight_line_s = walking_s(start_coord.distance_to(end_coord)).round() as u32;
-            let walk_s = if time.has_untimed_part {
-                time.walk_s.max(straight_line_s)
-            } else {
-                time.walk_s
+            let seconds_of = |time: &PathwayTime| {
+                if time.has_untimed_part {
+                    time.walk_s.max(straight_line_s)
+                } else {
+                    time.walk_s
+                }
             };
-            walks.insert((start, end), walk_s);
+            let time = StationWalkTime {
+                shortest_s: seconds_of(&shortest),
+                step_free_s: step_free_times.get(&end).map(seconds_of),
+            };
+            walks.insert((start, end), time);
         }
     }
     // toronto's dundas west station has pathways out of its subway platforms and none into them
-    for ((from, to), walk_s) in walks.clone() {
-        walks.entry((to, from)).or_insert(walk_s);
+    for ((from, to), time) in walks.clone() {
+        walks.entry((to, from)).or_insert(time);
     }
     walks
 }
@@ -207,6 +255,7 @@ fn walks_between(
 fn times_from(
     pathways: &HashMap<usize, Vec<Pathway>>,
     start: usize,
+    is_used: impl Fn(&Pathway) -> bool,
 ) -> HashMap<usize, PathwayTime> {
     let at_the_start = PathwayTime {
         walk_s: 0,
@@ -218,7 +267,8 @@ fn times_from(
         if time > time_to[&point] {
             continue;
         }
-        for pathway in pathways.get(&point).into_iter().flatten() {
+        let leaving = pathways.get(&point).into_iter().flatten();
+        for pathway in leaving.filter(|pathway| is_used(pathway)) {
             let arrival = PathwayTime {
                 walk_s: time.walk_s + pathway.walk_s,
                 has_untimed_part: time.has_untimed_part || pathway.is_untimed,

@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use itinera_graph::{Coord, Graph};
 use itinera_transit::{
-    DEFAULT_MAX_WALK_S, TransitError, TransitNetwork, TripRequest, TripTime, parse_local_time,
+    DEFAULT_MAX_WALK_S, TransitError, TransitNetwork, Traveller, TripRequest, TripTime,
+    parse_local_time,
 };
 use jiff::civil::DateTime;
 
@@ -44,15 +45,19 @@ fn main() {
     // a prime step spreads the pairs over the city, the same ones on every run
     let coord = |index: usize| in_the_city[index * 7_919 % in_the_city.len()];
     type TripTimeFrom = fn(DateTime) -> TripTime;
-    let kinds: [(&str, TripTimeFrom); 3] = [
-        ("departures", TripTime::DepartAt),
-        ("one-hour windows", |from| TripTime::DepartWithin {
-            from,
-            minutes: 60,
+    let kinds: [(&str, Traveller, TripTimeFrom); 4] = [
+        ("departures", Traveller::OnFoot, TripTime::DepartAt),
+        ("one-hour windows", Traveller::OnFoot, |from| {
+            TripTime::DepartWithin { from, minutes: 60 }
         }),
-        ("arrivals", TripTime::ArriveBy),
+        ("arrivals", Traveller::OnFoot, TripTime::ArriveBy),
+        (
+            "wheelchair departures",
+            Traveller::InWheelchair,
+            TripTime::DepartAt,
+        ),
     ];
-    for (kind, trip_time) in kinds {
+    for (kind, traveller, trip_time) in kinds {
         let mut plan_times: Vec<Duration> = Vec::with_capacity(PLAN_COUNT);
         let mut without_journey = 0;
         for index in 0..PLAN_COUNT {
@@ -64,6 +69,7 @@ fn main() {
                 to: coord(2 * index + 1),
                 time: trip_time(local_time),
                 max_walk_s: DEFAULT_MAX_WALK_S,
+                traveller,
             };
             let start = Instant::now();
             let planned = network.plan(&graph, &request);
@@ -76,7 +82,8 @@ fn main() {
                 Err(
                     TransitError::NoJourney
                     | TransitError::NoJourneyInWindow { .. }
-                    | TransitError::NoJourneyBeforeArrival,
+                    | TransitError::NoJourneyBeforeArrival
+                    | TransitError::NoWheelchairJourney { .. },
                 ) => without_journey += 1,
                 Err(error) => panic!("{error}"),
             }

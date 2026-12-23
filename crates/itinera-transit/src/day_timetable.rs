@@ -3,6 +3,7 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 
 use crate::timetable::{StopPattern, StopTime, Timetable, Trip};
+use crate::traveller::Traveller;
 
 pub(crate) const SECONDS_PER_DAY: i32 = 86_400;
 
@@ -48,7 +49,7 @@ pub(crate) fn seconds_between(start: Timestamp, end: Timestamp) -> i32 {
 }
 
 impl DayTimetable {
-    pub fn build(timetable: &Timetable, date: Date) -> Self {
+    pub fn build(timetable: &Timetable, date: Date, traveller: Traveller) -> Self {
         let start = timestamp(&timetable.time_zone, date.at(0, 0, 0, 0));
         let midnight_s = |days: i64| {
             let midnight = date.saturating_add(days.days()).at(0, 0, 0, 0);
@@ -72,7 +73,7 @@ impl DayTimetable {
                 .map(|service| service.runs_on(service_date))
                 .collect();
             for (trip_index, trip) in (0..).zip(&timetable.trips) {
-                if !runs[trip.service as usize] {
+                if !runs[trip.service as usize] || !traveller.can_use(trip.wheelchair_access) {
                     continue;
                 }
                 let shift_s = service_start_s + trip.shift_s;

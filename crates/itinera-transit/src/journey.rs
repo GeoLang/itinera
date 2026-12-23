@@ -284,7 +284,9 @@ impl JourneyBuilder<'_> {
     }
 
     fn walk_leg(&self, start_s: i32, end_s: i32, start: WalkEnd, end: WalkEnd) -> WalkLeg {
-        let path = start.door.path_to(self.graph, end.door);
+        let path = start
+            .door
+            .path_to(self.graph, end.door, &self.walks.profile);
         let mut geometry = vec![start.place.coord];
         geometry.extend(path.geometry);
         geometry.push(end.place.coord);

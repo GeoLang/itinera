@@ -221,6 +221,15 @@ paths:
             maximum: 1800
             default: 900
           description: Longest first walk and longest last walk, in seconds
+        - name: wheelchair
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Use only trips and stops marked as accessible, and walks without steps, stairs or
+            escalators. What the feeds have no information for is left out and counted in
+            `left_out_for_wheelchair`. Slope, kerbs, surface and width are not checked.
       responses:
         '200':
           description: Journeys
@@ -234,6 +243,10 @@ paths:
                     type: array
                     items:
                       $ref: '#/components/schemas/TransitJourney'
+                  left_out_for_wheelchair:
+                    description: Only with `wheelchair=true`, the sum over all feeds
+                    allOf:
+                      - $ref: '#/components/schemas/LeftOutForWheelchair'
         '400':
           description: >-
             Bad coordinate, time, `window_minutes` or `max_walk_s`, a point outside the network, a date
@@ -247,7 +260,8 @@ paths:
         '404':
           description: >-
             No journey arrives within 24 hours of `departure`, leaves within
-            `window_minutes`, or leaves in the 24 hours before `arrival`
+            `window_minutes`, or leaves in the 24 hours before `arrival`. With `wheelchair=true`
+            the message has the counts of what was left out
           content:
             application/json:
               schema:
@@ -299,6 +313,15 @@ paths:
             maximum: 1800
             default: 900
           description: Longest walk from the start and from each stop, in seconds
+        - name: wheelchair
+          in: query
+          schema:
+            type: boolean
+            default: false
+          description: >-
+            Use only trips and stops marked as accessible, and walks without steps, stairs or
+            escalators. What the feeds have no information for is left out and counted in
+            `left_out_for_wheelchair`. Slope, kerbs, surface and width are not checked.
       responses:
         '200':
           description: Reached areas
@@ -325,6 +348,10 @@ paths:
                         type: array
                         items:
                           $ref: '#/components/schemas/LatLonPair'
+                  left_out_for_wheelchair:
+                    description: Only with `wheelchair=true`, the sum over all feeds
+                    allOf:
+                      - $ref: '#/components/schemas/LeftOutForWheelchair'
         '400':
           description: >-
             Bad time, `max_seconds` or `max_walk_s`, a point outside the network, a date
@@ -995,6 +1022,32 @@ components:
         stops_outside_road_network:
           type: integer
           description: Stops that can be ridden through but not walked to
+        left_out_for_wheelchair:
+          $ref: '#/components/schemas/LeftOutForWheelchair'
+
+    LeftOutForWheelchair:
+      type: object
+      description: What a trip with `wheelchair=true` cannot use because of gaps in the feed
+      required:
+        - trips_without_information
+        - stops_without_information
+        - entrances_without_information
+        - accessible_stops_without_step_free_way
+      properties:
+        trips_without_information:
+          type: integer
+          description: Trips with an empty or 0 `wheelchair_accessible`
+        stops_without_information:
+          type: integer
+          description: Stops with an empty or 0 `wheelchair_boarding`, also at their station
+        entrances_without_information:
+          type: integer
+          description: Station entrances with an empty or 0 `wheelchair_boarding`, also at their station
+        accessible_stops_without_step_free_way:
+          type: integer
+          description: >-
+            Stops marked accessible where the feed lists no step-free way from the street, or
+            none to it. They can still be used to change where a step-free walk is listed.
 
     TransitJourney:
       type: object

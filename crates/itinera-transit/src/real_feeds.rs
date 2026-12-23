@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
 
@@ -10,6 +10,7 @@ use crate::day_timetable::{DayTimetable, SECONDS_PER_DAY, seconds_between};
 use crate::network::{DEFAULT_MAX_WALK_S, TransitNetwork, TripRequest, TripTime};
 use crate::raptor::{Ends, Search};
 use crate::stop_walks::{Place, StopWalk, StopWalks, direct_walk_s};
+use crate::traveller::Traveller;
 
 const MOST_RIDES: usize = 12;
 const NEVER: i32 = i32::MAX;
@@ -19,6 +20,7 @@ struct FeedCounts {
     stops: usize,
     trips: usize,
     trips_on_december_22: usize,
+    trips_with_a_ride_on_december_22: usize,
 }
 
 struct RandomNumbers(u64);
@@ -43,6 +45,7 @@ struct ReferenceStopTime {
 
 struct ReferenceTrip {
     service: String,
+    takes_wheelchairs: bool,
     stop_times: Vec<ReferenceStopTime>,
 }
 
@@ -50,6 +53,7 @@ struct ReferenceFeed {
     trips: Vec<ReferenceTrip>,
     calendar: Vec<HashMap<String, String>>,
     calendar_dates: Vec<HashMap<String, String>>,
+    stops: Vec<HashMap<String, String>>,
 }
 
 struct Connection {
@@ -85,6 +89,9 @@ impl ReferenceFeed {
             trip_index.insert(trip["trip_id"].clone(), trips.len());
             trips.push(ReferenceTrip {
                 service: trip["service_id"].clone(),
+                takes_wheelchairs: trip
+                    .get("wheelchair_accessible")
+                    .is_some_and(|value| value == "1"),
                 stop_times: Vec::new(),
             });
         }
@@ -126,7 +133,32 @@ impl ReferenceFeed {
             trips,
             calendar: rows(path, "calendar.txt"),
             calendar_dates: rows(path, "calendar_dates.txt"),
+            stops: rows(path, "stops.txt"),
         }
+    }
+
+    fn accessible_places(&self) -> HashSet<[u64; 2]> {
+        let access_of: HashMap<&str, &str> = self
+            .stops
+            .iter()
+            .map(|row| (row["stop_id"].as_str(), row["wheelchair_boarding"].as_str()))
+            .collect();
+        let is_accessible =
+            |row: &&HashMap<String, String>| match row["wheelchair_boarding"].as_str() {
+                "" | "0" => access_of.get(row["parent_station"].as_str()) == Some(&"1"),
+                access => access == "1",
+            };
+        self.stops
+            .iter()
+            .filter(|row| matches!(row["location_type"].as_str(), "" | "0"))
+            .filter(is_accessible)
+            .map(|row| {
+                place_key(Coord::new(
+                    row["stop_lat"].parse().unwrap(),
+                    row["stop_lon"].parse().unwrap(),
+                ))
+            })
+            .collect()
     }
 
     fn runs_on(&self, service: &str, date: Date) -> bool {
@@ -157,13 +189,14 @@ impl ReferenceFeed {
     }
 
     // no clock change falls in the two weeks of either feed, so a day is 86,400 s
-    fn connections_around(&self, date: Date) -> Vec<Connection> {
+    fn connections_around(&self, date: Date, traveller: Traveller) -> Vec<Connection> {
         let mut connections = Vec::new();
         for days in -2..=1 {
             let services = self.services_on(date.checked_add(days.days()).unwrap());
             let shift_s = days * SECONDS_PER_DAY;
             for (trip_index, trip) in self.trips.iter().enumerate() {
-                if !services[trip.service.as_str()] {
+                let can_ride = traveller == Traveller::OnFoot || trip.takes_wheelchairs;
+                if !services[trip.service.as_str()] || !can_ride {
                     continue;
                 }
                 let trip_on_day = trip_index + (days + 2) as usize * self.trips.len();
@@ -266,7 +299,11 @@ struct RidesAndArrival {
     arrival_s: i32,
 }
 
-fn compare_with_connection_scan(city: &str, expected: &FeedCounts) {
+fn place_key(coord: Coord) -> [u64; 2] {
+    [coord.lat.to_bits(), coord.lon.to_bits()]
+}
+
+fn compare_with_connection_scan(city: &str, traveller: Traveller, expected: &FeedCounts) {
     let directory = PathBuf::from(std::env::var("ITINERA_TRANSIT_PROOF_DATA").unwrap());
     let feed_path = directory.join(format!("{city}.zip"));
     let graph_path = directory.join(format!("{city}.graph.bin"));
@@ -279,22 +316,39 @@ fn compare_with_connection_scan(city: &str, expected: &FeedCounts) {
     assert_eq!(feed.trips, expected.trips);
     let services = reference.services_on(date(2026, 12, 22));
     let timetable = &network.timetable;
-    let trips_on_december_22 = timetable
+    let trips_with_a_ride_on_december_22 = timetable
         .trips
         .iter()
-        .filter(|trip| timetable.services[trip.service as usize].runs_on(date(2026, 12, 22)))
+        .filter(|trip| {
+            timetable.services[trip.service as usize].runs_on(date(2026, 12, 22))
+                && traveller.can_use(trip.wheelchair_access)
+        })
         .count();
     let reference_trips: Vec<&ReferenceTrip> = reference
         .trips
         .iter()
-        .filter(|trip| services[trip.service.as_str()])
+        .filter(|trip| {
+            services[trip.service.as_str()]
+                && (traveller == Traveller::OnFoot || trip.takes_wheelchairs)
+        })
         .collect();
     assert_eq!(reference_trips.len(), expected.trips_on_december_22);
-    // 9 trips of toronto's route 507 have one stop on this day
     let with_a_ride = reference_trips
         .iter()
         .filter(|trip| trip.stop_times.len() > 1);
-    assert_eq!(trips_on_december_22, with_a_ride.count());
+    assert_eq!(
+        with_a_ride.count(),
+        expected.trips_with_a_ride_on_december_22
+    );
+    assert_eq!(
+        trips_with_a_ride_on_december_22,
+        expected.trips_with_a_ride_on_december_22
+    );
+    let walks = network.walks_of(&graph, traveller);
+    let accessible_places = match traveller {
+        Traveller::OnFoot => None,
+        Traveller::InWheelchair => Some(reference.accessible_places()),
+    };
 
     let mut random = RandomNumbers(20_261_222);
     let mut journeys_checked = 0;
@@ -306,8 +360,8 @@ fn compare_with_connection_scan(city: &str, expected: &FeedCounts) {
         date(2026, 12, 27),
         date(2027, 1, 1),
     ] {
-        let connections = reference.connections_around(day);
-        let day_timetable = DayTimetable::build(timetable, day);
+        let connections = reference.connections_around(day, traveller);
+        let day_timetable = DayTimetable::build(timetable, day, traveller);
         for _ in 0..250 {
             let departure_s = random.below(SECONDS_PER_DAY as usize) as i32;
             let mut stop = || random.below(stop_count) as u32;
@@ -330,7 +384,7 @@ fn compare_with_connection_scan(city: &str, expected: &FeedCounts) {
             let search = Search {
                 patterns: &timetable.patterns,
                 day: &day_timetable,
-                changes: &network.walks.changes,
+                changes: &walks.changes,
             };
             let found: Vec<RidesAndArrival> = search
                 .fastest_rides(&ends)
@@ -345,8 +399,7 @@ fn compare_with_connection_scan(city: &str, expected: &FeedCounts) {
                     }
                 })
                 .collect();
-            let scanned =
-                reference.connection_scan(&connections, &network.walks, stop_count, &ends);
+            let scanned = reference.connection_scan(&connections, walks, stop_count, &ends);
             assert_eq!(
                 found, scanned,
                 "stop {from} to {to} on {day} at {departure_s} s"
@@ -362,19 +415,21 @@ fn compare_with_connection_scan(city: &str, expected: &FeedCounts) {
             };
             let (from, to) = (near_a_stop(), near_a_stop());
             let (Ok(origin), Ok(destination)) = (
-                Place::snap(&graph, "origin", from),
-                Place::snap(&graph, "destination", to),
+                Place::snap(&graph, "origin", from, &walks.profile),
+                Place::snap(&graph, "destination", to, &walks.profile),
             ) else {
                 continue;
             };
-            let direct_walk_s = direct_walk_s(&graph, &origin, &destination, DEFAULT_MAX_WALK_S);
+            let direct_walk_s = direct_walk_s(
+                &graph,
+                &origin,
+                &destination,
+                DEFAULT_MAX_WALK_S,
+                &walks.profile,
+            );
             let (access, egress) = (
-                network
-                    .walks
-                    .walks_to_stops(&graph, &origin, DEFAULT_MAX_WALK_S),
-                network
-                    .walks
-                    .walks_from_stops(&graph, &destination, DEFAULT_MAX_WALK_S),
+                walks.walks_to_stops(&graph, &origin, DEFAULT_MAX_WALK_S),
+                walks.walks_from_stops(&graph, &destination, DEFAULT_MAX_WALK_S),
             );
             let scan_from = |departure_s: i32| {
                 let ends = Ends {
@@ -384,7 +439,7 @@ fn compare_with_connection_scan(city: &str, expected: &FeedCounts) {
                     departure_s,
                     latest_arrival_s: departure_s + SECONDS_PER_DAY,
                 };
-                reference.connection_scan(&connections, &network.walks, stop_count, &ends)
+                reference.connection_scan(&connections, walks, stop_count, &ends)
             };
             let mut scanned = scan_from(departure_s);
             scanned.reverse();
@@ -403,10 +458,14 @@ fn compare_with_connection_scan(city: &str, expected: &FeedCounts) {
                     to,
                     time,
                     max_walk_s: DEFAULT_MAX_WALK_S,
+                    traveller,
                 };
                 let journeys = network.plan(&graph, &request).unwrap_or_default();
                 for journey in &journeys {
                     check_that_legs_connect(journey, from, to);
+                    if let Some(places) = &accessible_places {
+                        check_that_rides_start_and_end_at(places, journey);
+                    }
                 }
                 journeys
                     .iter()
@@ -530,6 +589,15 @@ fn check_arrivals(
     assert_eq!(fewest_rides_from(from_s), None, "{from_s} by {arrival_s} s");
 }
 
+fn check_that_rides_start_and_end_at(places: &HashSet<[u64; 2]>, journey: &crate::Journey) {
+    for leg in &journey.legs {
+        if let crate::Leg::Ride(ride) = leg {
+            assert!(places.contains(&place_key(ride.from.coord)), "{journey:?}");
+            assert!(places.contains(&place_key(ride.to.coord)), "{journey:?}");
+        }
+    }
+}
+
 fn check_that_legs_connect(journey: &crate::Journey, from: Coord, to: Coord) {
     use crate::Leg;
     let mut now = journey.departure.timestamp();
@@ -565,10 +633,12 @@ fn check_that_legs_connect(journey: &crate::Journey, from: Coord, to: Coord) {
 fn monaco_journeys_match_a_connection_scan() {
     compare_with_connection_scan(
         "monaco",
+        Traveller::OnFoot,
         &FeedCounts {
             stops: 93,
             trips: 2_441,
             trips_on_december_22: 1_318,
+            trips_with_a_ride_on_december_22: 1_318,
         },
     );
 }
@@ -578,10 +648,28 @@ fn monaco_journeys_match_a_connection_scan() {
 fn toronto_journeys_match_a_connection_scan() {
     compare_with_connection_scan(
         "toronto",
+        Traveller::OnFoot,
         &FeedCounts {
             stops: 9_330,
             trips: 198_967,
             trips_on_december_22: 38_168,
+            // 9 trips of route 507 have one stop
+            trips_with_a_ride_on_december_22: 38_159,
+        },
+    );
+}
+
+#[test]
+#[ignore = "needs the feeds and graphs from scripts/prove-transit.sh"]
+fn toronto_wheelchair_journeys_match_a_connection_scan() {
+    compare_with_connection_scan(
+        "toronto",
+        Traveller::InWheelchair,
+        &FeedCounts {
+            stops: 9_330,
+            trips: 198_967,
+            trips_on_december_22: 34_092,
+            trips_with_a_ride_on_december_22: 34_092,
         },
     );
 }

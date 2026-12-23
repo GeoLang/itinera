@@ -1,8 +1,12 @@
+use std::fmt;
+use std::ops::Add;
 use std::sync::Arc;
 
 use itinera_graph::Coord;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
+
+use crate::traveller::Traveller;
 
 // gtfs pickup_type and drop_off_type 1 mean boarding or alighting is not allowed
 const NOT_ALLOWED: u8 = 1;
@@ -39,6 +43,52 @@ pub struct Feed {
     pub skipped_pickup_window_rows: usize,
     pub skipped_route_or_trip_transfers: usize,
     pub stops_outside_road_network: usize,
+    pub left_out_for_wheelchair: LeftOutForWheelchair,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LeftOutForWheelchair {
+    pub trips_without_information: usize,
+    pub stops_without_information: usize,
+    pub entrances_without_information: usize,
+    pub accessible_stops_without_step_free_way: usize,
+}
+
+impl Add for LeftOutForWheelchair {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            trips_without_information: self.trips_without_information
+                + other.trips_without_information,
+            stops_without_information: self.stops_without_information
+                + other.stops_without_information,
+            entrances_without_information: self.entrances_without_information
+                + other.entrances_without_information,
+            accessible_stops_without_step_free_way: self.accessible_stops_without_step_free_way
+                + other.accessible_stops_without_step_free_way,
+        }
+    }
+}
+
+impl fmt::Display for LeftOutForWheelchair {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            formatter,
+            "the feeds have no wheelchair information for {} trips, {} stops and {} station entrances, and list no step-free way to or from {} accessible stops",
+            self.trips_without_information,
+            self.stops_without_information,
+            self.entrances_without_information,
+            self.accessible_stops_without_step_free_way
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WheelchairAccess {
+    Unknown,
+    Possible,
+    NotPossible,
 }
 
 pub(crate) struct Stop {
@@ -47,6 +97,7 @@ pub(crate) struct Stop {
     pub coord: Coord,
     pub station: Option<u32>,
     pub street_access: StreetAccess,
+    pub wheelchair_access: WheelchairAccess,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,20 +109,43 @@ pub(crate) enum StreetAccess {
 
 pub(crate) struct Entrance {
     pub coord: Coord,
-    pub stops: Vec<StopBehindDoor>,
+    pub wheelchair_access: WheelchairAccess,
+    pub stops: Vec<StopBehindEntrance>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct StopBehindDoor {
+pub(crate) struct StopBehindEntrance {
     pub stop: u32,
-    pub from_street_s: u32,
-    pub to_street_s: u32,
+    pub from_street: StationWalkTime,
+    pub to_street: StationWalkTime,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct StationWalkTime {
+    pub shortest_s: u32,
+    pub step_free_s: Option<u32>,
+}
+
+impl StationWalkTime {
+    pub fn same_without_steps(walk_s: u32) -> Self {
+        Self {
+            shortest_s: walk_s,
+            step_free_s: Some(walk_s),
+        }
+    }
+
+    pub fn seconds_for(self, traveller: Traveller) -> Option<u32> {
+        match traveller {
+            Traveller::OnFoot => Some(self.shortest_s),
+            Traveller::InWheelchair => self.step_free_s,
+        }
+    }
 }
 
 pub(crate) struct StationWalk {
     pub from: u32,
     pub to: u32,
-    pub walk_s: u32,
+    pub time: StationWalkTime,
 }
 
 #[derive(Debug)]
@@ -134,6 +208,7 @@ pub(crate) struct Trip {
     pub first_stop_time: u32,
     pub shift_s: i32,
     pub headway_s: Option<u32>,
+    pub wheelchair_access: WheelchairAccess,
 }
 
 #[derive(Clone, Copy)]
