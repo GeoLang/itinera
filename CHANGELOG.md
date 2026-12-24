@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-24
+
 - 2026-12-23: `itinera serve` takes `--trip-updates` and `--service-alerts` with GTFS-Realtime URLs,
   read every 30 s. Trips and isochrones use the delays, cancellations and skipped stops, and a ride
   in `GET /transit/plan` has `live` and `alerts`. The Docker image takes the URLs in
