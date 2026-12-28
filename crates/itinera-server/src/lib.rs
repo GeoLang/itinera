@@ -7,7 +7,9 @@
 
 mod handlers;
 mod live_feeds;
+mod map_match;
 pub mod metrics;
+mod public_roads;
 mod state;
 mod transit;
 

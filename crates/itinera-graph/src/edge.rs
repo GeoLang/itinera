@@ -19,6 +19,8 @@ pub const ROAD_CLASS_NAMES: [&str; 12] = [
     "steps",
 ];
 
+pub const SERVICE_CLASS: u8 = 8;
+
 /// Name of an `Edge::road_class`. Values outside the table read as unknown.
 #[must_use]
 pub fn road_class_name(road_class: u8) -> &'static str {

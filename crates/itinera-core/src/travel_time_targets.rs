@@ -1,6 +1,7 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use itinera_graph::{DirectedWay, Graph, NodeId, RoadPoint, SpeedProfile};
+use rustc_hash::FxHashMap;
 
 use crate::astar::search;
 use crate::search_end::{search_goals, search_starts};
@@ -14,13 +15,13 @@ struct Goal {
 pub struct TravelTimeTargets {
     points: Vec<RoadPoint>,
     profile: SpeedProfile,
-    goals_at: HashMap<NodeId, Vec<Goal>>,
+    goals_at: FxHashMap<NodeId, Vec<Goal>>,
 }
 
 impl TravelTimeTargets {
     #[must_use]
     pub fn new(graph: &Graph, points: Vec<RoadPoint>, profile: &SpeedProfile) -> Self {
-        let mut goals_at: HashMap<NodeId, Vec<Goal>> = HashMap::new();
+        let mut goals_at: FxHashMap<NodeId, Vec<Goal>> = FxHashMap::default();
         for (target_index, point) in points.iter().enumerate() {
             for end in search_goals(graph, point, profile) {
                 goals_at.entry(end.node).or_default().push(Goal {

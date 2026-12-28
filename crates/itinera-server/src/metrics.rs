@@ -24,8 +24,8 @@ pub fn install() {
         "Delivery optimization requests"
     );
     metrics::describe_counter!(
-        "itinera_network_components_requests",
-        "Connected component requests"
+        "itinera_network_cut_off_roads_requests",
+        "Cut off roads requests"
     );
     metrics::describe_counter!("itinera_network_od_matrix_requests", "OD matrix requests");
     metrics::describe_counter!(
@@ -33,8 +33,8 @@ pub fn install() {
         "Closest facility requests"
     );
     metrics::describe_counter!(
-        "itinera_network_betweenness_requests",
-        "Betweenness centrality requests"
+        "itinera_network_busiest_roads_requests",
+        "Busiest roads requests"
     );
     metrics::describe_counter!(
         "itinera_transit_plan_requests",

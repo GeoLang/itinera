@@ -93,65 +93,38 @@ fn trace_point(lat: f64, lon: f64) -> Value {
     json!({ "lat": lat, "lon": lon })
 }
 
+fn road_names(body: &Value) -> Vec<&str> {
+    body["roads"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|road| road["name"].as_str().unwrap())
+        .collect()
+}
+
 #[tokio::test]
-async fn trace_along_one_side_matches_that_road() {
+async fn a_trace_around_a_corner_follows_both_roads_to_the_junction() {
     let (status, body) = post_match(json!({
-        "trace": [
-            trace_point(48.0020, 2.00001),
-            trace_point(48.0050, 2.00000),
-            trace_point(48.0080, 2.00002),
-        ],
+        "trace": [trace_point(48.0050, 2.00001), trace_point(48.0099, 2.00300)],
     }))
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert!(body["confidence"].as_f64().unwrap() > 0.0);
-    assert!(body["matched_route"].as_array().unwrap().len() >= 2);
-
-    let names: Vec<&str> = body["matched_points"]
+    let lines: Vec<&Value> = body["roads"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|p| p["road_name"].as_str().unwrap())
+        .map(|road| &road["lines"])
         .collect();
-    assert_eq!(names, vec![WEST_SIDE, WEST_SIDE, WEST_SIDE]);
-
-    let roads = body["road_segments"].as_array().unwrap();
-    assert_eq!(roads.len(), 1);
-    assert_eq!(roads[0]["road_name"], WEST_SIDE);
-    assert_eq!(roads[0]["road_class"], "tertiary");
-    // cars average 85 % of a 40 km/h limit
-    assert!((roads[0]["speed_kmh"].as_f64().unwrap() - 34.0).abs() < 1e-9);
-    assert!(body["total_distance_m"].as_f64().unwrap() > 0.0);
-}
-
-#[tokio::test]
-async fn a_car_trace_beside_a_footway_matches_the_road() {
-    let Graph {
-        mut nodes,
-        mut edges,
-        ..
-    } = diamond();
-    nodes.extend([node(4, 48.00, 2.0001), node(5, 48.01, 2.0001)]);
-    edges.extend(
-        bidi(4, 5, 1000.0, 5, "Riverside Path")
-            .into_iter()
-            .map(|edge| Edge {
-                road_class: FOOTWAY_CLASS,
-                ..edge
-            }),
-    );
-
-    let (status, body) = post_match_on(
-        Graph::build(nodes, edges),
-        json!({ "trace": [trace_point(48.0020, 2.0001), trace_point(48.0050, 2.0001)] }),
-    )
-    .await;
-
-    assert_eq!(status, StatusCode::OK);
-    for point in body["matched_points"].as_array().unwrap() {
-        assert_eq!(point["road_name"], WEST_SIDE);
-    }
+    assert_eq!(road_names(&body), [WEST_SIDE, NORTH_SIDE]);
+    assert_eq!(lines[0], &json!([[[48.005, 2.0], [48.01, 2.0]]]));
+    assert_eq!(lines[1], &json!([[[48.01, 2.0], [48.01, 2.003]]]));
+    // half of West Side and 3 tenths of North Side, 1000 m each
+    let distances = [0, 1].map(|index| body["roads"][index]["distance_m"].as_f64().unwrap());
+    assert!((distances[0] - 500.0).abs() < 0.01, "{distances:?}");
+    assert!((distances[1] - 300.0).abs() < 0.01, "{distances:?}");
+    assert!((body["distance_m"].as_f64().unwrap() - 800.0).abs() < 0.01);
+    assert_eq!(body["gap_count"], 0);
 }
 
 const CYCLEWAY_CLASS: u8 = 9;
@@ -183,55 +156,24 @@ fn street_beside_a_cycleway_and_a_footway() -> Graph {
 
 #[tokio::test]
 async fn a_trace_matches_only_the_roads_open_to_its_profile() {
-    let expected = [
-        ("driving", WEST_SIDE, 34.0),
-        ("walking", "Riverside Path", 5.0),
-        ("cycling", "Cycle Path", 15.0),
-    ];
-    for server_profile in [SpeedProfile::car(), SpeedProfile::pedestrian()] {
-        let state = AppState::new(street_beside_a_cycleway_and_a_footway(), server_profile);
-        for (profile, road, speed_kmh) in expected {
-            let trace = json!({
-                "trace": [trace_point(48.0020, 2.0002), trace_point(48.0050, 2.0002)],
-                "profile": profile,
-            });
-            let (status, body) = post_match_to(state.clone(), trace).await;
+    let state = AppState::new(
+        street_beside_a_cycleway_and_a_footway(),
+        SpeedProfile::car(),
+    );
+    for (profile, road) in [
+        ("car", WEST_SIDE),
+        ("pedestrian", "Riverside Path"),
+        ("bicycle", "Cycle Path"),
+    ] {
+        let trace = json!({
+            "trace": [trace_point(48.0020, 2.0002), trace_point(48.0050, 2.0002)],
+            "profile": profile,
+        });
+        let (status, body) = post_match_to(state.clone(), trace).await;
 
-            assert_eq!(status, StatusCode::OK);
-            for point in body["matched_points"].as_array().unwrap() {
-                assert_eq!(point["road_name"], road, "{profile}");
-            }
-            let matched_speed = body["road_segments"][0]["speed_kmh"].as_f64().unwrap();
-            assert!((matched_speed - speed_kmh).abs() < 1e-9, "{matched_speed}");
-        }
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(road_names(&body), [road], "{profile}");
     }
-}
-
-#[tokio::test]
-async fn a_one_way_road_driven_against_its_drawn_direction_is_matched() {
-    let Graph { nodes, edges, .. } = diamond();
-    let walkers_only = TravelModes::matching(|mode| mode == TravelMode::Pedestrian);
-    let edges = edges
-        .into_iter()
-        .map(|edge| Edge {
-            oneway: true,
-            open_to: if edge.runs_against_way {
-                TravelModes::ALL
-            } else {
-                walkers_only
-            },
-            ..edge
-        })
-        .collect();
-
-    let (_, body) = post_match_on(
-        Graph::build(nodes, edges),
-        json!({ "trace": [trace_point(48.0050, 2.0), trace_point(48.0020, 2.0)] }),
-    )
-    .await;
-
-    assert_eq!(body["matched_points"][0]["road_name"], WEST_SIDE);
-    assert_eq!(body["road_segments"].as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -244,41 +186,20 @@ async fn match_rejects_empty_trace() {
 
 #[tokio::test]
 async fn match_rejects_overlong_trace() {
-    let trace = vec![trace_point(48.0050, 2.00000); 1001];
+    let trace = vec![trace_point(48.0050, 2.00000); 20_001];
     let (status, body) = post_match(json!({ "trace": trace })).await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "trace has 1001 points, max 1000");
+    assert_eq!(body["error"], "trace has 20001 points, max 20000");
 }
 
 #[tokio::test]
-async fn match_rejects_unknown_profile() {
-    let (status, body) = post_match(json!({
-        "trace": [trace_point(48.0050, 2.00000)],
-        "profile": "hovercraft",
-    }))
-    .await;
-
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap()
-            .starts_with("unknown profile 'hovercraft'")
-    );
-}
-
-#[tokio::test]
-async fn match_rejects_a_search_radius_outside_the_allowed_range() {
-    let (status, body) = post_match(json!({
-        "trace": [trace_point(48.0050, 2.00000)],
-        "search_radius_m": 5000.0,
-    }))
-    .await;
+async fn a_trace_away_from_every_road_is_refused() {
+    let (status, body) = post_match(json!({ "trace": [trace_point(48.0050, 2.0050)] })).await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(
         body["error"],
-        "search_radius_m must be greater than 0 and at most 1000"
+        "no point of the trace is within 50 m of a road of the loaded network"
     );
 }

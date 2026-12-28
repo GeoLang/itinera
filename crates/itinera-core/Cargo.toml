@@ -10,6 +10,7 @@ authors.workspace = true
 [dependencies]
 geo = { workspace = true }
 itinera-graph = { workspace = true }
+rustc-hash = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

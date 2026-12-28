@@ -15,8 +15,8 @@ pub mod turn;
 
 pub use bbox::BoundingBox;
 pub use coord::{Coord, EARTH_RADIUS_M, SegmentPoint};
-pub use edge::{DrivingConditions, Edge, ROAD_CLASS_NAMES, road_class_name};
-pub use graph::Graph;
+pub use edge::{DrivingConditions, Edge, ROAD_CLASS_NAMES, SERVICE_CLASS, road_class_name};
+pub use graph::{Graph, OpenRoad};
 pub use node::{Node, NodeId};
 pub use profile::{MotorTiming, SpeedProfile, TravelMode, TravelModes};
 pub use road_point::{EdgePosition, RoadPoint};

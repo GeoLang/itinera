@@ -21,6 +21,11 @@ struct ClosestOnEdge {
     point: SegmentPoint,
 }
 
+pub struct OpenRoad {
+    pub edge_index: usize,
+    pub other_direction: Option<usize>,
+}
+
 const GRAPH_FILE: SavedFile = SavedFile {
     magic: "itinera-graph-v7",
     rebuild_command: "itinera import",
@@ -258,7 +263,8 @@ impl Graph {
         self.edge_weight(edge, profile) < f64::INFINITY
     }
 
-    fn edge_line(&self, edge: &Edge) -> Vec<Coord> {
+    #[must_use]
+    pub fn edge_line(&self, edge: &Edge) -> Vec<Coord> {
         let end_coord = |node: NodeId| self.nodes[node.0 as usize].coord;
         [
             &[end_coord(edge.from)],
@@ -266,6 +272,59 @@ impl Graph {
             &[end_coord(edge.to)],
         ]
         .concat()
+    }
+
+    fn closest_on_edge(&self, edge_index: usize, coord: Coord) -> ClosestOnEdge {
+        self.edge_line(&self.edges[edge_index])
+            .windows(2)
+            .enumerate()
+            .map(|(segment, ends)| {
+                let point = coord.closest_on_segment(ends[0], ends[1]);
+                ClosestOnEdge {
+                    edge_index,
+                    distance_m: coord.distance_to(point.coord),
+                    segment,
+                    point,
+                }
+            })
+            .min_by(|left, right| left.distance_m.total_cmp(&right.distance_m))
+            .expect("a line has two ends")
+    }
+
+    #[must_use]
+    pub fn road_points_within(
+        &self,
+        coord: Coord,
+        radius_m: f64,
+        profile: &SpeedProfile,
+    ) -> Vec<(RoadPoint, f64)> {
+        let mut found: Vec<(RoadPoint, f64)> = Vec::new();
+        for indexed in self
+            .edge_index()
+            .locate_within_distance(on_unit_sphere(coord), (radius_m / EARTH_RADIUS_M).powi(2))
+        {
+            let edge_index = indexed.data as usize;
+            if !self.is_open_to(&self.edges[edge_index], profile) {
+                continue;
+            }
+            let closest = self.closest_on_edge(edge_index, coord);
+            if closest.distance_m > radius_m {
+                continue;
+            }
+            let point = self.road_point(&closest, profile);
+            let is_known = found.iter().any(|(known, _)| match (known, &point) {
+                (RoadPoint::Junction(known), RoadPoint::Junction(node)) => known == node,
+                (RoadPoint::AlongRoad { positions, .. }, RoadPoint::AlongRoad { .. }) => positions
+                    .iter()
+                    .any(|position| position.edge_index == edge_index),
+                _ => false,
+            });
+            if !is_known {
+                found.push((point, closest.distance_m));
+            }
+        }
+        found.sort_by(|(_, left), (_, right)| left.total_cmp(right));
+        found
     }
 
     fn closest_open_edge(&self, coord: Coord, profile: &SpeedProfile) -> Option<ClosestOnEdge> {
@@ -286,20 +345,12 @@ impl Graph {
             if !self.is_open_to(edge, profile) {
                 continue;
             }
-            for (segment, ends) in self.edge_line(edge).windows(2).enumerate() {
-                let point = coord.closest_on_segment(ends[0], ends[1]);
-                let distance_m = coord.distance_to(point.coord);
-                if closest
-                    .as_ref()
-                    .is_none_or(|closest| distance_m < closest.distance_m)
-                {
-                    closest = Some(ClosestOnEdge {
-                        edge_index,
-                        distance_m,
-                        segment,
-                        point,
-                    });
-                }
+            let candidate = self.closest_on_edge(edge_index, coord);
+            if closest
+                .as_ref()
+                .is_none_or(|closest| candidate.distance_m < closest.distance_m)
+            {
+                closest = Some(candidate);
             }
         }
         closest
@@ -320,18 +371,22 @@ impl Graph {
             .map(|(_, other_index)| other_index)
     }
 
-    pub fn open_roads(&self, profile: &SpeedProfile) -> impl Iterator<Item = &Edge> {
-        self.edges
-            .iter()
-            .enumerate()
-            .filter(|(_, edge)| self.is_open_to(edge, profile))
-            .filter(|&(edge_index, edge)| {
-                !edge.runs_against_way
-                    || self
-                        .other_direction(edge_index)
-                        .is_none_or(|other| !self.is_open_to(&self.edges[other], profile))
+    #[must_use]
+    pub fn open_roads(&self, profile: &SpeedProfile) -> Vec<OpenRoad> {
+        (0..self.edges.len())
+            .filter(|&edge_index| self.is_open_to(&self.edges[edge_index], profile))
+            .filter_map(|edge_index| {
+                let other_direction = self
+                    .other_direction(edge_index)
+                    .filter(|&other| self.is_open_to(&self.edges[other], profile));
+                let is_listed_by_the_other =
+                    other_direction.is_some_and(|other| other < edge_index);
+                (!is_listed_by_the_other).then_some(OpenRoad {
+                    edge_index,
+                    other_direction,
+                })
             })
-            .map(|(_, edge)| edge)
+            .collect()
     }
 
     fn road_point(&self, closest: &ClosestOnEdge, profile: &SpeedProfile) -> RoadPoint {

@@ -5,7 +5,8 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use itinera_graph::turn::RestrictionType;
 use itinera_graph::{
-    Coord, DrivingConditions, Edge, Graph, Node, NodeId, SpeedProfile, TravelModes, TurnRestriction,
+    Coord, DrivingConditions, Edge, Graph, Node, NodeId, SERVICE_CLASS, SpeedProfile, TravelModes,
+    TurnRestriction,
 };
 use itinera_server::{AppState, router};
 use serde_json::{Value, json};
@@ -97,53 +98,13 @@ async fn post_json(graph: Graph, path: &str, body: Value) -> (StatusCode, Value)
     send(graph, request).await
 }
 
-async fn post_empty(graph: Graph, path: &str) -> (StatusCode, Value) {
-    let request = Request::builder()
-        .method("POST")
-        .uri(path)
-        .body(Body::empty())
-        .unwrap();
+async fn get_json(graph: Graph, uri: &str) -> (StatusCode, Value) {
+    let request = Request::builder().uri(uri).body(Body::empty()).unwrap();
     send(graph, request).await
 }
 
 fn point(lat: f64, lon: f64) -> Value {
     json!({ "lat": lat, "lon": lon })
-}
-
-#[tokio::test]
-async fn components_defaults_when_no_body_is_sent() {
-    let (status, body) = post_empty(diamond(), "/network/components").await;
-
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["num_nodes"], 4);
-    assert_eq!(body["num_components"], 1);
-    assert_eq!(body["largest_component_size"], 4);
-    assert_eq!(body["components"].as_array().unwrap().len(), 1);
-    assert_eq!(body["components"][0]["size"], 4);
-}
-
-#[tokio::test]
-async fn components_reports_each_disconnected_part() {
-    let (status, body) = post_json(two_components(), "/network/components", json!({})).await;
-
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["num_components"], 2);
-    assert_eq!(body["largest_component_size"], 2);
-    let sizes: Vec<u64> = body["components"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["size"].as_u64().unwrap())
-        .collect();
-    assert_eq!(sizes, vec![2, 2]);
-}
-
-#[tokio::test]
-async fn components_rejects_zero_top_k() {
-    let (status, body) = post_json(diamond(), "/network/components", json!({ "top_k": 0 })).await;
-
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "top_k must be between 1 and 1000");
 }
 
 #[tokio::test]
@@ -394,56 +355,177 @@ async fn every_endpoint_refuses_a_coordinate_that_is_not_on_earth() {
 }
 
 #[tokio::test]
-async fn betweenness_ranks_the_shared_intermediate_node() {
-    let (status, body) = post_json(
-        diamond(),
-        "/network/betweenness",
-        json!({ "sample_size": 4, "top_k": 4 }),
+async fn cut_off_roads_are_the_parts_outside_the_longest_one() {
+    let Graph { nodes, edges, .. } = two_components();
+    let mut edges = edges;
+    edges.push(Edge {
+        name: Some("Island Road".to_string()),
+        way_id: 3,
+        distance_m: 400.0,
+        ..edges[0].clone()
+    });
+    let mut nodes = nodes;
+    nodes.extend([node(4, 48.5, 2.5), node(5, 48.51, 2.5)]);
+    edges.extend(bidi(4, 5, 50.0, 4).into_iter().map(|edge| Edge {
+        road_class: SERVICE_CLASS,
+        ..edge
+    }));
+
+    let (status, body) = get_json(
+        Graph::build(nodes, edges),
+        "/network/cut-off-roads?profile=car",
     )
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["sampled_sources"], 4);
-    let nodes = body["nodes"].as_array().unwrap();
-    assert_eq!(nodes.len(), 4);
-
-    // node 1 carries both 0 -> 3 and 3 -> 0
-    assert_eq!(nodes[0]["node_id"], 1);
-    assert_eq!(nodes[0]["score"].as_f64().unwrap(), 2.0);
-    assert_eq!(nodes[0]["lat"].as_f64().unwrap(), 48.01);
-    assert_eq!(nodes[0]["lon"].as_f64().unwrap(), 2.00);
-
-    // node 2 is on the expensive side and carries nothing
-    let node_2 = nodes.iter().find(|n| n["node_id"] == 2).unwrap();
-    assert_eq!(node_2["score"].as_f64().unwrap(), 0.0);
+    // the pair near 48.0 has 1000 m and the second road of 400 m
+    assert_eq!(
+        body,
+        json!({
+            "main_part_m": 1400.0,
+            "part_count": 1,
+            "service_only_part_count": 1,
+            "cut_off_m": 1000.0,
+            "parts": [{
+                "junctions": 2,
+                "distance_m": 1000.0,
+                "longest_named_road": null,
+                "lines": [[[49.0, 3.0], [49.01, 3.0]]],
+            }],
+        })
+    );
 }
 
 #[tokio::test]
-async fn betweenness_honours_top_k() {
+async fn the_busiest_roads_have_the_most_trips_and_their_line() {
+    let (status, body) = get_json(diamond(), "/network/busiest-roads").await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["junctions"], 4);
+    assert_eq!(body["sampled_starts"], 4);
+    let roads = body["roads"].as_array().unwrap();
+    assert_eq!(roads.len(), 4);
+    // 0-1 has the trips 0-1 and 0-3 and half of 1-2, each both ways, 5 of 12
+    for road in &roads[..2] {
+        assert!((road["share_of_trips"].as_f64().unwrap() - 5.0 / 12.0).abs() < 1e-12);
+        assert_eq!(road["distance_m"], 1000.0);
+        assert_eq!(road["road_class"], "tertiary");
+    }
+    assert_eq!(roads[0]["line"], json!([[48.0, 2.0], [48.01, 2.0]]));
+}
+
+#[tokio::test]
+async fn the_answer_of_one_mode_is_not_given_for_another() {
+    let Graph { nodes, edges, .. } = two_components();
+    let edges = edges
+        .into_iter()
+        .map(|edge| Edge {
+            road_class: if edge.way_id == 2 { 10 } else { 5 },
+            ..edge
+        })
+        .collect();
+    let app = router(AppState::new(
+        Graph::build(nodes, edges),
+        SpeedProfile::car(),
+    ));
+
+    for (profile, part_count) in [("car", 0), ("pedestrian", 1), ("car", 0)] {
+        let request = Request::builder()
+            .uri(format!("/network/cut-off-roads?profile={profile}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["part_count"], part_count, "{profile}");
+    }
+}
+
+fn delivery_stop(id: &str, lat: f64, lon: f64) -> Value {
+    json!({ "id": id, "lat": lat, "lng": lon })
+}
+
+#[tokio::test]
+async fn stops_are_ordered_by_road_time_with_the_road_line() {
+    let depot = json!({ "lat": 48.00, "lng": 2.00 });
+    let stops = [
+        delivery_stop("near by road only", 48.01, 2.01),
+        delivery_stop("near in a straight line", 48.00, 2.01),
+    ];
+
     let (status, body) = post_json(
         diamond(),
-        "/network/betweenness",
-        json!({ "sample_size": 4, "top_k": 1 }),
+        "/delivery/optimize",
+        json!({ "depot": depot, "stops": stops, "return_to_depot": false }),
     )
     .await;
 
     assert_eq!(status, StatusCode::OK);
-    let nodes = body["nodes"].as_array().unwrap();
-    assert_eq!(nodes.len(), 1);
-    assert_eq!(nodes[0]["node_id"], 1);
+    // 0-1-3 takes 144 s and 3-2 takes 216 s, 0-2 first takes 432 s
+    let ids: Vec<&str> = body["ordered_stops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|stop| stop["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["near by road only", "near in a straight line"]);
+    assert_eq!(body["total_distance_m"], 5000.0);
+    assert_eq!(body["estimated_duration_s"], 360.0);
+    assert_eq!(
+        body["geometry"],
+        json!([[48.0, 2.0], [48.01, 2.0], [48.01, 2.01], [48.0, 2.01]])
+    );
 }
 
 #[tokio::test]
-async fn betweenness_rejects_zero_sample_size() {
+async fn a_stop_without_a_road_to_it_is_refused_by_its_number() {
     let (status, body) = post_json(
-        diamond(),
-        "/network/betweenness",
-        json!({ "sample_size": 0 }),
+        two_components(),
+        "/delivery/optimize",
+        json!({
+            "depot": { "lat": 48.00, "lng": 2.00 },
+            "stops": [delivery_stop("a", 48.01, 2.00), delivery_stop("b", 49.00, 3.00)],
+        }),
     )
     .await;
 
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"], "sample_size must be between 1 and 1000");
+    assert_eq!(
+        body["error"],
+        "no road joins stop 2 with the other places in both directions"
+    );
+}
+
+#[tokio::test]
+async fn a_first_stop_at_a_cut_off_depot_is_the_one_refused() {
+    let stops = [(49.00, 3.00), (48.00, 2.00), (48.01, 2.00), (48.00, 2.00)]
+        .map(|(lat, lon)| delivery_stop("a", lat, lon));
+    let (status, body) = post_json(
+        two_components(),
+        "/delivery/optimize",
+        json!({ "depot": { "lat": 49.00, "lng": 3.00 }, "stops": stops }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"],
+        "no road joins stop 1 with the other places in both directions"
+    );
+}
+
+#[tokio::test]
+async fn more_than_100_stops_are_refused() {
+    let stops = vec![delivery_stop("a", 48.01, 2.00); 101];
+    let (status, body) = post_json(
+        diamond(),
+        "/delivery/optimize",
+        json!({ "depot": { "lat": 48.00, "lng": 2.00 }, "stops": stops }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "101 stops requested, max 100");
 }
 
 fn street_grid(side: u32) -> Graph {
@@ -480,20 +562,18 @@ fn street_grid(side: u32) -> Graph {
 }
 
 #[tokio::test]
-async fn health_answers_while_betweenness_is_running() {
+async fn health_answers_while_the_busiest_roads_are_computed() {
     // tokio tests run on one thread, so work done on it delays every other request
     let app = router(AppState::new(street_grid(40), SpeedProfile::car()));
     let finished = std::sync::Mutex::new(Vec::new());
 
-    let betweenness = async {
+    let busiest_roads = async {
         let request = Request::builder()
-            .method("POST")
-            .uri("/network/betweenness")
-            .header("content-type", "application/json")
-            .body(Body::from(json!({ "sample_size": 200 }).to_string()))
+            .uri("/network/busiest-roads")
+            .body(Body::empty())
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
-        finished.lock().unwrap().push("betweenness");
+        finished.lock().unwrap().push("busiest roads");
         response.status()
     };
     let health = async {
@@ -506,15 +586,15 @@ async fn health_answers_while_betweenness_is_running() {
         response.status()
     };
 
-    let mut betweenness = std::pin::pin!(betweenness);
+    let mut busiest_roads = std::pin::pin!(busiest_roads);
     // started first, so it reaches its computation before the health request is sent
     assert!(
         std::future::poll_fn(|context| {
-            std::task::Poll::Ready(betweenness.as_mut().poll(context).is_pending())
+            std::task::Poll::Ready(busiest_roads.as_mut().poll(context).is_pending())
         })
         .await
     );
     assert_eq!(health.await, StatusCode::OK);
-    assert_eq!(betweenness.await, StatusCode::OK);
-    assert_eq!(*finished.lock().unwrap(), ["health", "betweenness"]);
+    assert_eq!(busiest_roads.await, StatusCode::OK);
+    assert_eq!(*finished.lock().unwrap(), ["health", "busiest roads"]);
 }

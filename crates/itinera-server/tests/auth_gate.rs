@@ -47,10 +47,10 @@ async fn itinera_jwt_secret_needs_a_role_token_on_every_route_except_the_probes(
         (Method::GET, "/isochrone"),
         (Method::POST, "/match"),
         (Method::POST, "/delivery/optimize"),
-        (Method::POST, "/network/components"),
+        (Method::GET, "/network/cut-off-roads"),
         (Method::POST, "/network/od-matrix"),
         (Method::POST, "/network/closest-facility"),
-        (Method::POST, "/network/betweenness"),
+        (Method::GET, "/network/busiest-roads"),
         (Method::GET, "/transit/feeds"),
         (Method::GET, "/transit/plan"),
     ];

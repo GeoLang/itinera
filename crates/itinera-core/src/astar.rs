@@ -1,7 +1,8 @@
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::BinaryHeap;
 
 use itinera_graph::{Coord, DirectedWay, Edge, Graph, NodeId, RoadPoint, SpeedProfile};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::error::RoutingError;
 use crate::route::{Route, route_from_edges};
@@ -49,7 +50,7 @@ fn travel_time_heuristic(from: Coord, to: Coord) -> f64 {
 
 pub(crate) type NodeAndIncomingWay = (u32, DirectedWay);
 pub(crate) type PreviousEdges<'graph> =
-    HashMap<NodeAndIncomingWay, (NodeAndIncomingWay, &'graph Edge)>;
+    FxHashMap<NodeAndIncomingWay, (NodeAndIncomingWay, &'graph Edge)>;
 
 pub(crate) fn search<'graph>(
     graph: &'graph Graph,
@@ -58,9 +59,9 @@ pub(crate) fn search<'graph>(
     heuristic: impl Fn(NodeId) -> f64,
     mut cost_limit_after_settling: impl FnMut(NodeId, DirectedWay, f64) -> f64,
 ) -> PreviousEdges<'graph> {
-    let mut g_scores: HashMap<NodeAndIncomingWay, f64> = HashMap::new();
-    let mut prev = PreviousEdges::new();
-    let mut settled: HashSet<NodeAndIncomingWay> = HashSet::new();
+    let mut g_scores: FxHashMap<NodeAndIncomingWay, f64> = FxHashMap::default();
+    let mut prev = PreviousEdges::default();
+    let mut settled: FxHashSet<NodeAndIncomingWay> = FxHashSet::default();
 
     let mut heap = BinaryHeap::new();
     for start in starts {

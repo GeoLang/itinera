@@ -14,14 +14,15 @@ use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 
 use itinera_core::{
-    ContractionHierarchy, DEFAULT_CONCAVITY, Route, RouteStep, astar, dijkstra, isochrone,
-    network_analysis, vrp,
+    ContractionHierarchy, DEFAULT_CONCAVITY, Route, RouteStep, astar, dijkstra, fastest_stop_order,
+    isochrone, network_analysis,
 };
 use itinera_graph::{Coord, Graph, RoadPoint, SpeedProfile};
-use itinera_match::{GpsPoint, MapMatchRequest, MapMatchResult, match_trace};
 
+use crate::map_match::match_handler;
 use crate::metrics;
-use crate::state::{AppState, MatchNetwork, MatchNetworks};
+use crate::public_roads::{busiest_roads_handler, cut_off_roads_handler};
+use crate::state::AppState;
 use crate::transit::{transit_feeds, transit_isochrone, transit_plan};
 
 /// Build the HTTP router.
@@ -35,10 +36,10 @@ pub fn router(state: AppState) -> Router {
         .route("/isochrone", get(isochrone_handler))
         .route("/match", post(match_handler))
         .route("/delivery/optimize", post(delivery_optimize))
-        .route("/network/components", post(network_components))
+        .route("/network/busiest-roads", get(busiest_roads_handler))
+        .route("/network/cut-off-roads", get(cut_off_roads_handler))
         .route("/network/od-matrix", post(network_od_matrix))
         .route("/network/closest-facility", post(network_closest_facility))
-        .route("/network/betweenness", post(network_betweenness))
         .route("/transit/feeds", get(transit_feeds))
         .route("/transit/plan", get(transit_plan))
         .route("/transit/isochrone", get(transit_isochrone))
@@ -345,7 +346,7 @@ pub(crate) fn checked_coord(label: &str, lat: f64, lon: f64) -> Result<Coord, St
     Ok(Coord::new(lat, lon))
 }
 
-fn resolve_profile(
+pub(crate) fn resolve_profile(
     name: Option<&str>,
     default: &SpeedProfile,
 ) -> Result<SpeedProfile, (StatusCode, Json<ErrorResponse>)> {
@@ -361,103 +362,6 @@ fn resolve_profile(
 
 pub(crate) fn bad_request(msg: String) -> (StatusCode, Json<ErrorResponse>) {
     (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg }))
-}
-
-// === Map Matching ===
-
-// the matcher scores every candidate pair between consecutive points, so both the
-// trace length and the radius that decides how many candidates a point has are capped
-const MAX_MATCH_TRACE_POINTS: usize = 1000;
-const DEFAULT_MATCH_SEARCH_RADIUS_M: f64 = 50.0;
-const MAX_MATCH_SEARCH_RADIUS_M: f64 = 1000.0;
-
-#[derive(Debug, Deserialize)]
-struct MatchRequest {
-    trace: Vec<TracePoint>,
-    /// Profile: "driving" (default), "walking", "cycling"
-    profile: Option<String>,
-    /// How far from a trace point to look for roads (default 50).
-    search_radius_m: Option<f64>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TracePoint {
-    lat: f64,
-    lon: f64,
-    timestamp: Option<f64>,
-    accuracy_m: Option<f64>,
-    speed_mps: Option<f64>,
-    bearing_deg: Option<f64>,
-}
-
-async fn match_handler(
-    State(state): State<AppState>,
-    Json(req): Json<MatchRequest>,
-) -> Result<Json<MapMatchResult>, (StatusCode, Json<ErrorResponse>)> {
-    ::metrics::counter!("itinera_match_requests").increment(1);
-    let network = resolve_match_network(req.profile.as_deref(), &state.match_networks)?;
-    let search_radius_m = resolve_search_radius(req.search_radius_m)?;
-
-    if req.trace.is_empty() {
-        return Err(bad_request("trace must not be empty".to_string()));
-    }
-    if req.trace.len() > MAX_MATCH_TRACE_POINTS {
-        return Err(bad_request(format!(
-            "trace has {} points, max {MAX_MATCH_TRACE_POINTS}",
-            req.trace.len()
-        )));
-    }
-
-    for (index, point) in req.trace.iter().enumerate() {
-        checked_coord(&format!("trace point {index}"), point.lat, point.lon)
-            .map_err(bad_request)?;
-    }
-
-    let request = MapMatchRequest {
-        trace: req
-            .trace
-            .iter()
-            .map(|p| GpsPoint {
-                latitude: p.lat,
-                longitude: p.lon,
-                timestamp: p.timestamp,
-                accuracy_m: p.accuracy_m,
-                speed_mps: p.speed_mps,
-                bearing_deg: p.bearing_deg,
-            })
-            .collect(),
-        search_radius_m,
-    };
-
-    let graph = state.graph.clone();
-    let matched = run_with_permit(&state.routing_permits, move || {
-        match_trace(&request, network.roads(&graph))
-    });
-    Ok(Json(matched.await))
-}
-
-fn resolve_match_network(
-    name: Option<&str>,
-    networks: &MatchNetworks,
-) -> Result<Arc<MatchNetwork>, (StatusCode, Json<ErrorResponse>)> {
-    match name {
-        None | Some("driving") => Ok(networks.driving.clone()),
-        Some("walking") => Ok(networks.walking.clone()),
-        Some("cycling") => Ok(networks.cycling.clone()),
-        Some(name) => Err(bad_request(format!(
-            "unknown profile '{name}'; valid options: driving, walking, cycling"
-        ))),
-    }
-}
-
-fn resolve_search_radius(radius_m: Option<f64>) -> Result<f64, (StatusCode, Json<ErrorResponse>)> {
-    let radius_m = radius_m.unwrap_or(DEFAULT_MATCH_SEARCH_RADIUS_M);
-    if radius_m <= 0.0 || radius_m > MAX_MATCH_SEARCH_RADIUS_M || radius_m.is_nan() {
-        return Err(bad_request(format!(
-            "search_radius_m must be greater than 0 and at most {MAX_MATCH_SEARCH_RADIUS_M}"
-        )));
-    }
-    Ok(radius_m)
 }
 
 // === Delivery Optimization ===
@@ -492,6 +396,7 @@ struct DeliveryOptimizeResponse {
     ordered_stops: Vec<OrderedStop>,
     total_distance_m: f64,
     estimated_duration_s: f64,
+    geometry: Vec<[f64; 2]>,
 }
 
 #[derive(Debug, Serialize)]
@@ -502,6 +407,15 @@ struct OrderedStop {
     sequence: usize,
 }
 
+const MAX_DELIVERY_STOPS: usize = 100;
+
+struct PlannedTrip {
+    order: Vec<usize>,
+    distance_m: f64,
+    duration_s: f64,
+    line: Vec<Coord>,
+}
+
 async fn delivery_optimize(
     State(state): State<AppState>,
     Json(req): Json<DeliveryOptimizeRequest>,
@@ -510,79 +424,120 @@ async fn delivery_optimize(
     if req.stops.is_empty() {
         return Err(bad_request("at least one stop required".into()));
     }
-    if req.stops.len() > 500 {
-        return Err(bad_request("max 500 stops supported".into()));
+    if req.stops.len() > MAX_DELIVERY_STOPS {
+        return Err(bad_request(format!(
+            "{} stops requested, max {MAX_DELIVERY_STOPS}",
+            req.stops.len()
+        )));
     }
 
-    checked_coord("the depot", req.depot.lat, req.depot.lng).map_err(bad_request)?;
-    for stop in &req.stops {
-        checked_coord(&format!("stop '{}'", stop.id), stop.lat, stop.lng).map_err(bad_request)?;
-    }
-
-    let depot = vrp::Stop {
-        id: "depot".into(),
-        lat: req.depot.lat,
-        lng: req.depot.lng,
+    let snap = |label: String, lat: f64, lon: f64| {
+        checked_coord(&label, lat, lon)
+            .and_then(|coord| {
+                state
+                    .graph
+                    .snap_within_coverage(&label, coord, &state.profile)
+            })
+            .map_err(bad_request)
     };
-    let stops: Vec<vrp::Stop> = req
-        .stops
-        .iter()
-        .map(|s| vrp::Stop {
-            id: s.id.clone(),
-            lat: s.lat,
-            lng: s.lng,
-        })
-        .collect();
+    let mut places = vec![snap("the depot".into(), req.depot.lat, req.depot.lng)?];
+    for (stop, number) in req.stops.iter().zip(1..) {
+        places.push(snap(format!("stop {number}"), stop.lat, stop.lng)?);
+    }
 
-    let (result, stops) = run_with_permit(&state.routing_permits, move || {
-        let result = vrp::optimize_route(&depot, &stops, req.return_to_depot);
-        (result, stops)
+    let graph = state.graph.clone();
+    let profile = state.profile.clone();
+    let trip = run_with_permit(&state.network_analysis_permits, move || {
+        plan_trip(&graph, &places, req.return_to_depot, &profile)
     })
-    .await;
+    .await
+    .map_err(bad_request)?;
 
-    let ordered_stops: Vec<OrderedStop> = result
+    let ordered_stops = trip
         .order
         .iter()
-        .enumerate()
-        .map(|(seq, &idx)| OrderedStop {
-            id: stops[idx].id.clone(),
-            lat: stops[idx].lat,
-            lng: stops[idx].lng,
-            sequence: seq + 1,
+        .zip(1..)
+        .map(|(&place, sequence)| {
+            let stop = &req.stops[place - 1];
+            OrderedStop {
+                id: stop.id.clone(),
+                lat: stop.lat,
+                lng: stop.lng,
+                sequence,
+            }
         })
         .collect();
-
-    // Rough duration estimate: assume 30 km/h average for urban delivery
-    let duration_s = result.total_distance / (30_000.0 / 3600.0);
 
     Ok(Json(DeliveryOptimizeResponse {
         ordered_stops,
-        total_distance_m: result.total_distance,
-        estimated_duration_s: duration_s,
+        total_distance_m: trip.distance_m,
+        estimated_duration_s: trip.duration_s,
+        geometry: trip.line.iter().map(|c| [c.lat, c.lon]).collect(),
     }))
+}
+
+fn plan_trip(
+    graph: &Graph,
+    places: &[RoadPoint],
+    return_to_depot: bool,
+    profile: &SpeedProfile,
+) -> Result<PlannedTrip, String> {
+    let mut seconds: Vec<Vec<f64>> = Vec::with_capacity(places.len());
+    for origin in places {
+        let row = network_analysis::od_matrix(graph, std::slice::from_ref(origin), places, profile);
+        if row.len() < places.len() {
+            let (reached, missing): (Vec<usize>, Vec<usize>) = (0..places.len())
+                .partition(|&place| row.iter().any(|entry| entry.destination_index == place));
+            // the smaller group is the one away from the other places
+            let cut_off = if reached.len() < missing.len() {
+                reached[reached.len() - 1]
+            } else {
+                missing[0]
+            };
+            return Err(match cut_off {
+                0 => "no road joins the depot with every stop in both directions".to_string(),
+                stop => {
+                    format!("no road joins stop {stop} with the other places in both directions")
+                }
+            });
+        }
+        seconds.push(row.iter().map(|entry| entry.cost).collect());
+    }
+
+    let trip = fastest_stop_order(&seconds, return_to_depot);
+    let mut visited = vec![0];
+    visited.extend(&trip.order);
+    if return_to_depot {
+        visited.push(0);
+    }
+    let mut distance_m = 0.0;
+    let mut line: Vec<Coord> = Vec::new();
+    for leg in visited.windows(2) {
+        let (from, to) = (places[leg[0]].clone(), places[leg[1]].clone());
+        let route = astar(graph, from, to, profile).map_err(|error| error.to_string())?;
+        distance_m += route.distance_m;
+        line.extend(route.geometry);
+    }
+    line.dedup();
+    Ok(PlannedTrip {
+        order: trip.order,
+        distance_m,
+        duration_s: trip.duration_s,
+        line,
+    })
 }
 
 // === Network Analysis ===
 
-// od matrix, closest facility and betweenness run one search per origin, demand point or
-// sampled source, so every request is capped up front
+// od matrix and closest facility run one search per origin or demand point, so every request
+// is capped up front
 const MAX_NETWORK_POINTS: usize = 100;
 const MAX_NETWORK_PAIRS: usize = 2500;
-const MAX_BETWEENNESS_SAMPLE: usize = 1000;
-const MAX_TOP_K: usize = 1000;
-const DEFAULT_TOP_K: usize = 20;
-const DEFAULT_BETWEENNESS_SAMPLE: usize = 64;
 
 #[derive(Debug, Clone, Copy, Deserialize)]
 struct Point {
     lat: f64,
     lon: f64,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct ComponentsRequest {
-    /// Number of components to return, largest first (default 20).
-    top_k: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -597,29 +552,6 @@ struct ClosestFacilityRequest {
     demand_points: Vec<Point>,
     facilities: Vec<Point>,
     profile: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct BetweennessRequest {
-    /// Number of source nodes to sample (default 64).
-    sample_size: Option<usize>,
-    /// Number of nodes to return, highest score first (default 20).
-    top_k: Option<usize>,
-    profile: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct ComponentsResponse {
-    num_nodes: usize,
-    num_components: u32,
-    largest_component_size: usize,
-    components: Vec<ComponentSummary>,
-}
-
-#[derive(Debug, Serialize)]
-struct ComponentSummary {
-    component_id: u32,
-    size: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -646,55 +578,6 @@ struct FacilityAssignment {
     demand_index: usize,
     facility_index: usize,
     duration_s: f64,
-}
-
-#[derive(Debug, Serialize)]
-struct BetweennessResponse {
-    sampled_sources: usize,
-    nodes: Vec<CentralityEntry>,
-}
-
-#[derive(Debug, Serialize)]
-struct CentralityEntry {
-    node_id: u32,
-    lat: f64,
-    lon: f64,
-    score: f64,
-}
-
-async fn network_components(
-    State(state): State<AppState>,
-    body: Option<Json<ComponentsRequest>>,
-) -> Result<Json<ComponentsResponse>, (StatusCode, Json<ErrorResponse>)> {
-    ::metrics::counter!("itinera_network_components_requests").increment(1);
-    let req = body.map(|Json(req)| req).unwrap_or_default();
-    let top_k = resolve_top_k(req.top_k)?;
-
-    let graph = state.graph.clone();
-    let result = run_with_permit(&state.network_analysis_permits, move || {
-        network_analysis::connected_components(&graph)
-    })
-    .await;
-
-    let mut components: Vec<ComponentSummary> = result
-        .component_sizes
-        .iter()
-        .map(|(&component_id, &size)| ComponentSummary { component_id, size })
-        .collect();
-    components.sort_by(|a, b| {
-        b.size
-            .cmp(&a.size)
-            .then_with(|| a.component_id.cmp(&b.component_id))
-    });
-    let largest_component_size = components.first().map_or(0, |c| c.size);
-    components.truncate(top_k);
-
-    Ok(Json(ComponentsResponse {
-        num_nodes: state.graph.num_nodes(),
-        num_components: result.num_components,
-        largest_component_size,
-        components,
-    }))
 }
 
 async fn network_od_matrix(
@@ -761,52 +644,6 @@ async fn network_closest_facility(
     }))
 }
 
-async fn network_betweenness(
-    State(state): State<AppState>,
-    Json(req): Json<BetweennessRequest>,
-) -> Result<Json<BetweennessResponse>, (StatusCode, Json<ErrorResponse>)> {
-    ::metrics::counter!("itinera_network_betweenness_requests").increment(1);
-    let profile = resolve_profile(req.profile.as_deref(), &state.profile)?;
-    let top_k = resolve_top_k(req.top_k)?;
-
-    let sample_size = req.sample_size.unwrap_or(DEFAULT_BETWEENNESS_SAMPLE);
-    if sample_size == 0 || sample_size > MAX_BETWEENNESS_SAMPLE {
-        return Err(bad_request(format!(
-            "sample_size must be between 1 and {MAX_BETWEENNESS_SAMPLE}"
-        )));
-    }
-
-    let graph = state.graph.clone();
-    let scores = run_with_permit(&state.network_analysis_permits, move || {
-        network_analysis::betweenness_centrality(&graph, &profile, sample_size)
-    })
-    .await;
-
-    let mut nodes: Vec<CentralityEntry> = scores
-        .into_iter()
-        .filter_map(|(node, score)| {
-            let coord = state.graph.node_coord(node)?;
-            Some(CentralityEntry {
-                node_id: node.0,
-                lat: coord.lat,
-                lon: coord.lon,
-                score,
-            })
-        })
-        .collect();
-    nodes.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| a.node_id.cmp(&b.node_id))
-    });
-    nodes.truncate(top_k);
-
-    Ok(Json(BetweennessResponse {
-        sampled_sources: sample_size.min(state.graph.num_nodes()),
-        nodes,
-    }))
-}
-
 fn check_points(name: &str, points: &[Point]) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
     if points.is_empty() {
         return Err(bad_request(format!("{name} must not be empty")));
@@ -827,16 +664,6 @@ fn check_pairs(pairs: usize) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
         )));
     }
     Ok(())
-}
-
-fn resolve_top_k(top_k: Option<usize>) -> Result<usize, (StatusCode, Json<ErrorResponse>)> {
-    let top_k = top_k.unwrap_or(DEFAULT_TOP_K);
-    if top_k == 0 || top_k > MAX_TOP_K {
-        return Err(bad_request(format!(
-            "top_k must be between 1 and {MAX_TOP_K}"
-        )));
-    }
-    Ok(top_k)
 }
 
 fn snap_points(

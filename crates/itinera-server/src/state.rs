@@ -1,17 +1,14 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use itinera_core::ContractionHierarchy;
-use itinera_graph::{Graph, SpeedProfile, TravelMode, road_class_name};
-use itinera_match::{RoadNetwork, RoadSegment};
+use itinera_graph::{Graph, SpeedProfile};
 use itinera_transit::TransitNetwork;
 use tokio::sync::Semaphore;
-use uuid::Uuid;
 
 use crate::live_feeds::{LiveFeed, keep_live_times_new};
-
-const UNNAMED_ROAD: &str = "unnamed";
+use crate::public_roads::PublicRoads;
 
 /// Shared application state for the HTTP server.
 #[derive(Clone)]
@@ -20,50 +17,10 @@ pub struct AppState {
     pub profile: SpeedProfile,
     /// Optional pre-built contraction hierarchy for fast queries.
     pub ch: Option<Arc<ContractionHierarchy>>,
-    pub(crate) match_networks: MatchNetworks,
+    pub(crate) public_roads: PublicRoads,
     pub routing_permits: Arc<Semaphore>,
     pub network_analysis_permits: Arc<Semaphore>,
     pub(crate) transit: Option<Arc<RwLock<TransitFeeds>>>,
-}
-
-pub(crate) struct MatchNetwork {
-    profile: SpeedProfile,
-    network: OnceLock<RoadNetwork>,
-}
-
-impl MatchNetwork {
-    fn new(profile: SpeedProfile) -> Arc<Self> {
-        Arc::new(Self {
-            profile,
-            network: OnceLock::new(),
-        })
-    }
-
-    pub fn roads(&self, graph: &Graph) -> &RoadNetwork {
-        self.network
-            .get_or_init(|| road_network_from_graph(graph, &self.profile))
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct MatchNetworks {
-    pub driving: Arc<MatchNetwork>,
-    pub walking: Arc<MatchNetwork>,
-    pub cycling: Arc<MatchNetwork>,
-}
-
-impl MatchNetworks {
-    fn for_server(server_profile: &SpeedProfile) -> Self {
-        let driving_profile = match server_profile.mode {
-            TravelMode::Car | TravelMode::Truck => server_profile.clone(),
-            TravelMode::Bicycle | TravelMode::Pedestrian => SpeedProfile::car(),
-        };
-        Self {
-            driving: MatchNetwork::new(driving_profile),
-            walking: MatchNetwork::new(SpeedProfile::pedestrian()),
-            cycling: MatchNetwork::new(SpeedProfile::bicycle()),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -111,13 +68,12 @@ fn load_network(feeds: &[FeedFile], graph: &Graph) -> Result<TransitNetwork, Str
 impl AppState {
     #[must_use]
     pub fn new(graph: Graph, profile: SpeedProfile) -> Self {
-        let match_networks = MatchNetworks::for_server(&profile);
         let core_count = std::thread::available_parallelism().map_or(1, |count| count.get());
         Self {
             graph: Arc::new(graph),
             profile,
             ch: None,
-            match_networks,
+            public_roads: PublicRoads::default(),
             routing_permits: Arc::new(Semaphore::new(core_count)),
             // network analysis can take seconds, half the cores keep answering routes
             network_analysis_permits: Arc::new(Semaphore::new(core_count.div_ceil(2))),
@@ -190,38 +146,4 @@ impl AppState {
         std::thread::spawn(move || keep_live_times_new(&transit, &live_feeds, read_every));
         Ok(self)
     }
-}
-
-/// One matcher segment per road, geometry in [lon, lat] order.
-fn road_network_from_graph(graph: &Graph, profile: &SpeedProfile) -> RoadNetwork {
-    let mut segments = Vec::new();
-
-    for edge in graph
-        .open_roads(profile)
-        .filter(|edge| edge.distance_m > 0.0)
-    {
-        let (Some(from), Some(to)) = (graph.node_coord(edge.from), graph.node_coord(edge.to))
-        else {
-            continue;
-        };
-
-        let mut geometry = Vec::with_capacity(edge.geometry.len() + 2);
-        geometry.push([from.lon, from.lat]);
-        geometry.extend(edge.geometry.iter().map(|coord| [coord.lon, coord.lat]));
-        geometry.push([to.lon, to.lat]);
-
-        segments.push(RoadSegment {
-            id: Uuid::new_v4(),
-            name: edge
-                .name
-                .clone()
-                .unwrap_or_else(|| UNNAMED_ROAD.to_string()),
-            road_class: road_class_name(edge.road_class).to_string(),
-            geometry,
-            average_speed_kmh: edge.distance_m * 3.6 / profile.seconds_along(edge),
-            oneway: edge.oneway,
-        });
-    }
-
-    RoadNetwork::new(segments)
 }
