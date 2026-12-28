@@ -125,7 +125,7 @@ fn points_to_use(
 }
 
 fn longest_path_m(jump_m: f64) -> f64 {
-    2.0 * jump_m + 500.0
+    2.0 * jump_m + 200.0
 }
 
 fn most_likely_candidates(

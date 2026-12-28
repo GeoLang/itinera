@@ -445,10 +445,22 @@ async fn delivery_optimize(
         places.push(snap(format!("stop {number}"), stop.lat, stop.lng)?);
     }
 
+    let places = Arc::new(places);
+    let mut seconds = Vec::with_capacity(places.len());
+    // one permit for each row, so a request with many stops lets the others in between
+    for place in 0..places.len() {
+        let (state, places) = (state.clone(), places.clone());
+        let row = run_with_permit(&state.network_analysis_permits.clone(), move || {
+            seconds_to_every_place(&state.graph, &places, place, &state.profile)
+        })
+        .await
+        .map_err(bad_request)?;
+        seconds.push(row);
+    }
     let graph = state.graph.clone();
     let profile = state.profile.clone();
     let trip = run_with_permit(&state.network_analysis_permits, move || {
-        plan_trip(&graph, &places, req.return_to_depot, &profile)
+        plan_trip(&graph, &places, &seconds, req.return_to_depot, &profile)
     })
     .await
     .map_err(bad_request)?;
@@ -476,35 +488,39 @@ async fn delivery_optimize(
     }))
 }
 
+fn seconds_to_every_place(
+    graph: &Graph,
+    places: &[RoadPoint],
+    origin: usize,
+    profile: &SpeedProfile,
+) -> Result<Vec<f64>, String> {
+    let origins = std::slice::from_ref(&places[origin]);
+    let row = network_analysis::od_matrix(graph, origins, places, profile);
+    if row.len() == places.len() {
+        return Ok(row.iter().map(|entry| entry.cost).collect());
+    }
+    let (reached, missing): (Vec<usize>, Vec<usize>) = (0..places.len())
+        .partition(|&place| row.iter().any(|entry| entry.destination_index == place));
+    // the smaller group is the one away from the other places
+    let cut_off = if reached.len() < missing.len() {
+        reached[reached.len() - 1]
+    } else {
+        missing[0]
+    };
+    Err(match cut_off {
+        0 => "no road joins the depot with every stop in both directions".to_string(),
+        stop => format!("no road joins stop {stop} with the other places in both directions"),
+    })
+}
+
 fn plan_trip(
     graph: &Graph,
     places: &[RoadPoint],
+    seconds: &[Vec<f64>],
     return_to_depot: bool,
     profile: &SpeedProfile,
 ) -> Result<PlannedTrip, String> {
-    let mut seconds: Vec<Vec<f64>> = Vec::with_capacity(places.len());
-    for origin in places {
-        let row = network_analysis::od_matrix(graph, std::slice::from_ref(origin), places, profile);
-        if row.len() < places.len() {
-            let (reached, missing): (Vec<usize>, Vec<usize>) = (0..places.len())
-                .partition(|&place| row.iter().any(|entry| entry.destination_index == place));
-            // the smaller group is the one away from the other places
-            let cut_off = if reached.len() < missing.len() {
-                reached[reached.len() - 1]
-            } else {
-                missing[0]
-            };
-            return Err(match cut_off {
-                0 => "no road joins the depot with every stop in both directions".to_string(),
-                stop => {
-                    format!("no road joins stop {stop} with the other places in both directions")
-                }
-            });
-        }
-        seconds.push(row.iter().map(|entry| entry.cost).collect());
-    }
-
-    let trip = fastest_stop_order(&seconds, return_to_depot);
+    let trip = fastest_stop_order(seconds, return_to_depot);
     let mut visited = vec![0];
     visited.extend(&trip.order);
     if return_to_depot {

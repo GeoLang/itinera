@@ -79,7 +79,7 @@ pub(crate) async fn match_handler(
         .map_err(bad_request)?;
 
     let graph = state.graph.clone();
-    let matched = run_with_permit(&state.network_analysis_permits, move || {
+    let matched = run_with_permit(&state.routing_permits, move || {
         match_trace(&graph, &profile, &trace)
     })
     .await;
