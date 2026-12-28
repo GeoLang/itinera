@@ -156,12 +156,12 @@
 <tr><td>GET</td><td><code>/transit/plan?from=lat,lon&amp;to=lat,lon&amp;departure=...</code></td><td>Trips by public transit leaving at a local time, or with <code>arrival</code> arriving by one</td></tr>
 <tr><td>GET</td><td><code>/transit/isochrone?lat=...&amp;lon=...&amp;departure=...&amp;max_seconds=...</code></td><td>Areas reached by public transit and on foot</td></tr>
 <tr><td>GET</td><td><code>/transit/feeds</code></td><td>Loaded GTFS feeds, their dates and skipped rows</td></tr>
-<tr><td>POST</td><td><code>/match</code></td><td>Snap a GPS trace to the road network</td></tr>
-<tr><td>POST</td><td><code>/delivery/optimize</code></td><td>Stop ordering over great-circle distances at a fixed 30 km/h, not road distances</td></tr>
-<tr><td>POST</td><td><code>/network/components</code></td><td>Connected components of the graph</td></tr>
+<tr><td>POST</td><td><code>/match</code></td><td>Roads and kilometres driven, from a GPS trace</td></tr>
+<tr><td>POST</td><td><code>/delivery/optimize</code></td><td>Stop order by road time, with the road line</td></tr>
+<tr><td>GET</td><td><code>/network/cut-off-roads</code></td><td>Roads that no other road joins to the rest</td></tr>
 <tr><td>POST</td><td><code>/network/od-matrix</code></td><td>Origin-destination travel time matrix</td></tr>
 <tr><td>POST</td><td><code>/network/closest-facility</code></td><td>Nearest facility for each demand point</td></tr>
-<tr><td>POST</td><td><code>/network/betweenness</code></td><td>Approximate betweenness centrality</td></tr>
+<tr><td>GET</td><td><code>/network/busiest-roads</code></td><td>Roads that the most fastest trips use</td></tr>
 <tr><td>GET</td><td><code>/health</code></td><td>Health check</td></tr>
 <tr><td>GET</td><td><code>/healthz</code>, <code>/readyz</code></td><td>Liveness and readiness probes</td></tr>
 <tr><td>GET</td><td><code>/metrics</code></td><td>Prometheus metrics</td></tr>

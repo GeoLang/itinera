@@ -419,13 +419,11 @@ paths:
 
   /match:
     post:
-      summary: Map match a GPS trace
+      summary: Put a GPS trace on the roads it was driven on
       description: >-
-        Snap a noisy GPS trace onto the loaded routing graph with a hidden Markov
-        model. The graph is indexed as one segment per road, so a two-way road
-        counts once. Only roads open to `profile` are matched, and the first request with
-        a profile takes longer because its roads are indexed then. Coordinates in the response are [lon, lat]. Only `lat` and
-        `lon` steer the match, the other trace point fields are accepted and unused.
+        Matches the trace to the roads open to `profile` with a hidden Markov model, and
+        joins the points along the road network, with one-way roads and turn bans. A point
+        less than 50 m from the last one used is left out. The trace is not stored.
       requestBody:
         required: true
         content:
@@ -437,73 +435,52 @@ paths:
                 trace:
                   type: array
                   minItems: 1
-                  maxItems: 1000
+                  maxItems: 20000
+                  description: In the order driven
                   items:
-                    $ref: '#/components/schemas/TracePoint'
+                    $ref: '#/components/schemas/Point'
                 profile:
-                  $ref: '#/components/schemas/MatchProfile'
-                search_radius_m:
-                  type: number
-                  format: double
-                  default: 50
-                  exclusiveMinimum: 0
-                  maximum: 1000
-                  description: How far from a trace point to look for roads
+                  $ref: '#/components/schemas/Profile'
       responses:
         '200':
-          description: The matched trace
+          description: The roads driven
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  id:
-                    type: string
-                    format: uuid
-                  matched_points:
+                  distance_m:
+                    type: number
+                  mean_distance_from_road_m:
+                    type: number
+                    description: How far the points used are from their road, on average
+                  points_without_road:
+                    type: integer
+                    description: Points with no road within 50 m, which are left out
+                  gap_count:
+                    type: integer
+                    description: Places where no road joins two points, so nothing is counted between them
+                  roads:
                     type: array
-                    description: One per trace point, in request order
+                    description: Longest first. A road driven twice counts twice
                     items:
                       type: object
                       properties:
-                        original:
-                          $ref: '#/components/schemas/LonLatPair'
-                        snapped:
-                          $ref: '#/components/schemas/LonLatPair'
-                        distance_from_road_m:
-                          type: number
-                        road_name:
+                        name:
                           type: [string, 'null']
-                          description: Null where no road was within the search radius
-                  matched_route:
-                    type: array
-                    description: The snapped points, without the points that have no road nearby
-                    items:
-                      $ref: '#/components/schemas/LonLatPair'
-                  confidence:
-                    type: number
-                    description: 0 to 1, the mean fit of the matched points
-                  total_distance_m:
-                    type: number
-                    description: Length of `matched_route`
-                  road_segments:
-                    type: array
-                    description: Roads the trace ran along, longest first
-                    items:
-                      type: object
-                      properties:
-                        road_name:
-                          type: string
+                          description: Null for the unnamed roads of one class
                         road_class:
                           type: string
                         distance_m:
                           type: number
-                        duration_secs:
-                          type: number
-                        speed_kmh:
-                          type: number
+                        lines:
+                          type: array
+                          items:
+                            type: array
+                            items:
+                              $ref: '#/components/schemas/LatLonPair'
         '400':
-          description: Empty or oversized trace (max 1000 points), or a bad coordinate, profile or radius
+          description: Empty or oversized trace, a bad coordinate or profile, or no road within 50 m of any point
           content:
             application/json:
               schema:
@@ -513,8 +490,10 @@ paths:
 
   /delivery/optimize:
     post:
-      summary: Optimize delivery route
-      description: Order a set of stops into a short tour from a depot.
+      summary: Order stops by road time
+      description: >-
+        Orders the stops from a depot by travel time on the road, for the profile of the server.
+        The order is not proven to be the fastest one.
       requestBody:
         required: true
         content:
@@ -535,7 +514,7 @@ paths:
                       format: double
                 stops:
                   type: array
-                  description: 1 to 500 stops
+                  description: 1 to 100 stops
                   items:
                     type: object
                     required: [id, lat, lng]
@@ -579,52 +558,68 @@ paths:
                     type: number
                   estimated_duration_s:
                     type: number
-                    description: Straight-line distance at an assumed 30 km/h
+                  geometry:
+                    type: array
+                    description: The roads from the depot through the stops
+                    items:
+                      $ref: '#/components/schemas/LatLonPair'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: No stops or too many, a point outside the network, or a stop that no road joins with the others
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
 
-  /network/components:
-    post:
-      summary: Connected components
-      description: Weakly connected components of the loaded graph.
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                top_k:
-                  type: integer
-                  default: 20
-                  minimum: 1
-                  maximum: 1000
-                  description: Number of components to return, largest first
+  /network/cut-off-roads:
+    get:
+      summary: Roads cut off from the rest
+      description: >-
+        Groups of roads open to the profile that no other such road joins to the longest
+        group. One-way roads count as joining both ends. The answer is computed once for
+        each profile and kept.
+      parameters:
+        - name: profile
+          in: query
+          schema:
+            $ref: '#/components/schemas/Profile'
       responses:
         '200':
-          description: Component summary
+          description: The groups, longest first
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  num_nodes:
+                  main_part_m:
+                    type: number
+                  part_count:
                     type: integer
-                  num_components:
+                    description: Groups outside the longest one, also those past the 1000 listed
+                  service_only_part_count:
                     type: integer
-                  largest_component_size:
-                    type: integer
-                  components:
+                    description: Groups with service roads only, such as car parks, which are not in the other fields
+                  cut_off_m:
+                    type: number
+                  parts:
                     type: array
+                    maxItems: 1000
                     items:
                       type: object
                       properties:
-                        component_id:
+                        junctions:
                           type: integer
-                        size:
-                          type: integer
+                        distance_m:
+                          type: number
+                        longest_named_road:
+                          type: [string, 'null']
+                        lines:
+                          type: array
+                          items:
+                            type: array
+                            items:
+                              $ref: '#/components/schemas/LatLonPair'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -748,58 +743,49 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
-  /network/betweenness:
-    post:
-      summary: Betweenness centrality
+  /network/busiest-roads:
+    get:
+      summary: Busiest roads
       description: >-
-        Approximate betweenness centrality from an evenly spaced sample of source
-        nodes. Scores are scaled back up to the full node count when sampling.
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              properties:
-                sample_size:
-                  type: integer
-                  default: 64
-                  minimum: 1
-                  maximum: 1000
-                  description: Source nodes to sample, capped at the graph size
-                top_k:
-                  type: integer
-                  default: 20
-                  minimum: 1
-                  maximum: 1000
-                  description: Number of nodes to return, highest score first
-                profile:
-                  $ref: '#/components/schemas/Profile'
+        Edge betweenness: the share of fastest trips that use each road, both directions
+        together, from an evenly spaced sample of junctions to every other one. Turn bans
+        are not used. The answer is computed once for each profile and kept. A network of
+        more than 1000000 junctions is refused.
+      parameters:
+        - name: profile
+          in: query
+          schema:
+            $ref: '#/components/schemas/Profile'
       responses:
         '200':
-          description: Scored nodes
+          description: The 1000 roads with the highest share, highest first
           content:
             application/json:
               schema:
                 type: object
                 properties:
-                  sampled_sources:
+                  junctions:
                     type: integer
-                  nodes:
+                  sampled_starts:
+                    type: integer
+                  roads:
                     type: array
                     items:
                       type: object
                       properties:
-                        node_id:
-                          type: integer
-                        lat:
+                        name:
+                          type: [string, 'null']
+                        road_class:
+                          type: string
+                        share_of_trips:
                           type: number
-                          format: double
-                        lon:
+                          description: 0 to 1
+                        distance_m:
                           type: number
-                          format: double
-                        score:
-                          type: number
+                        line:
+                          type: array
+                          items:
+                            $ref: '#/components/schemas/LatLonPair'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -919,45 +905,6 @@ components:
       items:
         type: number
         format: double
-
-    LonLatPair:
-      type: array
-      description: "[lon, lat]"
-      minItems: 2
-      maxItems: 2
-      items:
-        type: number
-        format: double
-
-    MatchProfile:
-      type: string
-      description: driving is cars, or trucks on a server started with `--profile truck`
-      enum: [driving, walking, cycling]
-      default: driving
-
-    TracePoint:
-      type: object
-      required: [lat, lon]
-      properties:
-        lat:
-          type: number
-          format: double
-        lon:
-          type: number
-          format: double
-        timestamp:
-          type: number
-          format: double
-          description: Seconds, any epoch
-        accuracy_m:
-          type: number
-          format: double
-        speed_mps:
-          type: number
-          format: double
-        bearing_deg:
-          type: number
-          format: double
 
     ErrorResponse:
       type: object

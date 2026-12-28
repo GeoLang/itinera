@@ -19,10 +19,10 @@ The routing crates have no C dependencies. The server's JWT stack pulls in `aws-
 - **OSM import**: XML and PBF into a compressed sparse row graph with a reverse index, saved with postcard. A file without roads fails the import.
 - **Profiles**: car, bicycle, pedestrian and truck speed tables, see [Routing Profiles](#routing-profiles).
 - **Turn-by-turn**: one step for each stretch of road, with its start and the maneuver there.
-- **Map matching**: HMM snapping of GPS traces onto the loaded graph.
-- **Network analysis**: connected components, OD matrix, closest facility, approximate betweenness centrality.
+- **Map matching**: the roads a GPS trace was driven on and the kilometres of each, with a hidden Markov model over the loaded graph.
+- **Network analysis**: OD matrix, closest facility, busiest roads, roads cut off from the rest.
 - **Public transit**: trips by bus, tram, subway, train and ferry from GTFS feeds, with walking over the road graph.
-- **Delivery stop ordering**: nearest neighbour plus 2-opt over great-circle distances.
+- **Delivery stop ordering**: by travel time on the road, up to 100 stops, with the road line. The order is not proven to be the fastest one.
 - **Coverage check**: a route, isochrone or network analysis point outside the loaded network is refused with a message naming the network bounds. The bounds are the ones declared in the OSM file, otherwise the node extent grown by the longest edge.
 
 ## Architecture
@@ -130,12 +130,12 @@ docker run -p 3000:3000 -v "$PWD/data:/data" ghcr.io/geolang/itinera:latest
 | `GET /transit/plan?from=lat,lon&to=lat,lon&departure=...` | Trips by public transit leaving at a local time, or with `arrival` arriving by one |
 | `GET /transit/isochrone?lat=...&lon=...&departure=...&max_seconds=...` | Areas reached by public transit and on foot |
 | `GET /transit/feeds` | Loaded GTFS feeds, their dates and skipped rows |
-| `POST /match` | Snap a GPS trace to the road network |
-| `POST /delivery/optimize` | Stop ordering over great-circle distances at a fixed 30 km/h, not road distances |
-| `POST /network/components` | Connected components of the graph |
+| `POST /match` | Roads and kilometres driven, from a GPS trace |
+| `POST /delivery/optimize` | Stop order by road time, with the road line |
+| `GET /network/cut-off-roads` | Roads that no other road joins to the rest |
 | `POST /network/od-matrix` | Origin-destination travel time matrix |
 | `POST /network/closest-facility` | Nearest facility for each demand point |
-| `POST /network/betweenness` | Approximate betweenness centrality |
+| `GET /network/busiest-roads` | Roads that the most fastest trips use |
 | `GET /health` | Health check |
 | `GET /healthz`, `GET /readyz` | Liveness and readiness probes |
 | `GET /metrics` | Prometheus metrics |
@@ -161,7 +161,7 @@ A ride has `live` true when its trip has a live update that is at most 5 minutes
 
 **Authentication:** with `ITINERA_JWT_SECRET` set, every endpoint except `/health`, `/healthz`, `/readyz` and `/metrics` needs an `Authorization: Bearer` header holding an HS256 JWT signed with that secret, carrying `sub`, `exp` and `role` claims. The server refuses to start when the secret is blank or under 32 bytes. With the variable unset it answers every request. `docker-compose.yml` takes it from the environment and falls back to a published development secret, so set your own before exposing the service. `openssl rand -hex 32` makes one.
 
-**Network analysis:** points are given as `{"lat": ..., "lon": ...}` and snap to the closest point along a road open to the profile. `/network/od-matrix` takes `origins` and `destinations`, `/network/closest-facility` takes `demand_points` and `facilities`, both capped at 100 points per list and 2500 pairs per request. `/network/betweenness` takes `sample_size` (1 to 1000, default 64). `/network/components` and `/network/betweenness` return the `top_k` largest results (default 20). Costs are travel times in seconds under the requested `profile`.
+**Network analysis:** points are given as `{"lat": ..., "lon": ...}` and snap to the closest point along a road open to the profile. `/network/od-matrix` takes `origins` and `destinations`, `/network/closest-facility` takes `demand_points` and `facilities`, both capped at 100 points per list and 2500 pairs per request. Costs are travel times in seconds under the requested `profile`.
 
 ```bash
 curl -X POST http://localhost:5000/network/od-matrix \
@@ -169,12 +169,14 @@ curl -X POST http://localhost:5000/network/od-matrix \
   -d '{"origins":[{"lat":48.8566,"lon":2.3522}],"destinations":[{"lat":48.8738,"lon":2.2950}]}'
 ```
 
-**Map matching:** `POST /match` takes a `trace` of `{"lat": ..., "lon": ...}` points, each optionally carrying `timestamp`, `accuracy_m`, `speed_mps` and `bearing_deg`, which are accepted but do not steer the match. The optional `profile` is `driving` (default), `walking` or `cycling`, and `search_radius_m` (default 50, max 1000) sets how far from a point the matcher looks for roads. A trace holds 1 to 1000 points. The graph is indexed as one segment per road, so a two-way road counts once. Each profile has an index of the roads open to it, which is built at the first request with that profile, so that request takes longer. The index stays in memory: for a graph of Toronto, 141 MB for `driving`, 144 MB for `cycling` and 254 MB for `walking`. The response gives the snapped points with their road names, the matched route through them, a confidence from 0 to 1, the total distance, and the roads the trace ran along with their travel times under the requested profile.
+`/network/busiest-roads` and `/network/cut-off-roads` take only `profile` and are about the whole loaded network. Each answer is computed at the first request for a profile and kept until the server stops, and requests that come in the meantime wait for that one computation. The busiest roads of Toronto (645,000 junctions) take 20 to 40 s the first time. They come from a sample of 128 start junctions, and on Toronto a share is at most 3 points off the one from 1024. A network of more than a million junctions is refused.
+
+**Map matching:** `POST /match` takes a `trace` of 1 to 20000 `{"lat": ..., "lon": ...}` points in the order driven, and a `profile`. The path between two points follows the roads open to the profile, with one-way roads and turn bans. A point less than 50 m from the last one used is left out, since noise would add metres that were not driven, so a detour shorter than that, and the last metres of the trace, can be missing. A point with no road within 50 m is left out too. When no road joins two points, or they are more than 5 km apart, nothing is counted between them and `gap_count` goes up. The trace is not stored, and its points are not logged. A trace of 20,000 points and 600 km took 0.7 s on the Toronto graph.
 
 ```bash
 curl -X POST http://localhost:5000/match \
   -H 'Content-Type: application/json' \
-  -d '{"trace":[{"lat":48.8566,"lon":2.3522},{"lat":48.8570,"lon":2.3530}],"profile":"driving"}'
+  -d '{"trace":[{"lat":48.8566,"lon":2.3522},{"lat":48.8570,"lon":2.3530}],"profile":"car"}'
 ```
 
 **Response (route):**
@@ -220,7 +222,7 @@ CH preprocessing time grows steeply with node count because the node ordering re
 
 Speeds in km/h. On a road with a `maxspeed`, cars drive at 85 % of it. `maxspeed:forward`, `maxspeed:backward`, mph and values such as `CA:urban` and `FR:zone30` are read. Without one, ramps are driven at half the speed of their class. A car loses 3 s at each `traffic_signals` or `stop` node, and 3.5 s at each intersection of three or more streets, except on motorways and trunk roads. Service roads do not count as streets there. Trucks drive like cars, but never over 90 km/h. These times are used by every endpoint, including `/match` and contraction hierarchies.
 
-`*_link` roads take their parent's class, `road` counts as unclassified, and `living_street` as service. `path`, `pedestrian` and `corridor` count as footway. A bicycle may use a footway only with `bicycle` set to `yes`, `designated` or `permissive`. Footways and cycleways that no street open to pedestrians leads to are left out. Import skips every other `highway` value, including `track`. `/match` uses only roads open to its own `profile`: `driving` is cars, or trucks on a server started with `--profile truck`, and it never matches a footway. A road whose `access`, `vehicle`, `motor_vehicle`, `motorcar`, `hgv`, `bicycle` or `foot` tag is `no`, `private` or reserved for buses, farming, forestry, military or emergency use is closed to the profiles that tag covers. Pedestrians go both ways along one-way roads, every other profile follows them. Truck weight and height limits are not checked. `bike`, `foot`, `walk` and `hgv` are accepted as profile aliases.
+`*_link` roads take their parent's class, `road` counts as unclassified, and `living_street` as service. `path`, `pedestrian` and `corridor` count as footway. A bicycle may use a footway only with `bicycle` set to `yes`, `designated` or `permissive`. Footways and cycleways that no street open to pedestrians leads to are left out. Import skips every other `highway` value, including `track`. `/match` uses only roads open to its `profile`, so a car trace is never put on a footway. A road whose `access`, `vehicle`, `motor_vehicle`, `motorcar`, `hgv`, `bicycle` or `foot` tag is `no`, `private` or reserved for buses, farming, forestry, military or emergency use is closed to the profiles that tag covers. Pedestrians go both ways along one-way roads, every other profile follows them. Truck weight and height limits are not checked. `bike`, `foot`, `walk` and `hgv` are accepted as profile aliases.
 
 ### What drive times represent
 
