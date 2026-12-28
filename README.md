@@ -22,7 +22,7 @@ The routing crates have no C dependencies. The server's JWT stack pulls in `aws-
 - **Map matching**: the roads a GPS trace was driven on and the kilometres of each, with a hidden Markov model over the loaded graph.
 - **Network analysis**: OD matrix, closest facility, busiest roads, roads cut off from the rest.
 - **Public transit**: trips by bus, tram, subway, train and ferry from GTFS feeds, with walking over the road graph.
-- **Delivery stop ordering**: by travel time on the road, up to 100 stops, with the road line. The order is not proven to be the fastest one.
+- **Delivery stop ordering**: by travel time on the road, up to 100 stops, with the road line. The order is not proven to be the fastest one. On the Toronto graph 10 stops take 1 to 5 s and 100 stops 21 to 39 s.
 - **Coverage check**: a route, isochrone or network analysis point outside the loaded network is refused with a message naming the network bounds. The bounds are the ones declared in the OSM file, otherwise the node extent grown by the longest edge.
 
 ## Architecture
@@ -171,7 +171,7 @@ curl -X POST http://localhost:5000/network/od-matrix \
 
 `/network/busiest-roads` and `/network/cut-off-roads` take only `profile` and are about the whole loaded network. Each answer is computed at the first request for a profile and kept until the server stops, and requests that come in the meantime wait for that one computation. The busiest roads of Toronto (645,000 junctions) take 20 to 40 s the first time. They come from a sample of 128 start junctions, and on Toronto a share is at most 3 points off the one from 1024. A network of more than a million junctions is refused.
 
-**Map matching:** `POST /match` takes a `trace` of 1 to 20000 `{"lat": ..., "lon": ...}` points in the order driven, and a `profile`. The path between two points follows the roads open to the profile, with one-way roads and turn bans. A point less than 50 m from the last one used is left out, since noise would add metres that were not driven, so a detour shorter than that, and the last metres of the trace, can be missing. A point with no road within 50 m is left out too. When no road joins two points, or they are more than 5 km apart, nothing is counted between them and `gap_count` goes up. The trace is not stored, and its points are not logged. A trace of 20,000 points and 600 km took 0.7 s on the Toronto graph.
+**Map matching:** `POST /match` takes a `trace` of 1 to 20000 `{"lat": ..., "lon": ...}` points in the order driven, and a `profile`. The path between two points follows the roads open to the profile, with one-way roads and turn bans. A point less than 50 m from the last one used is left out, since noise would add metres that were not driven, so a detour shorter than that, and the last metres of the trace, can be missing. A point with no road within 50 m is left out too. When no road joins two points, or they are more than 5 km apart, nothing is counted between them and `gap_count` goes up. The trace is not stored, and its points are not logged. A trace of 20,000 points and 1,200 km took 0.4 to 1.4 s on the Toronto graph.
 
 ```bash
 curl -X POST http://localhost:5000/match \
