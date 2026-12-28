@@ -22,7 +22,7 @@ The routing crates have no C dependencies. The server's JWT stack pulls in `aws-
 - **Map matching**: the roads a GPS trace was driven on and the kilometres of each, with a hidden Markov model over the loaded graph.
 - **Network analysis**: OD matrix, closest facility, busiest roads, roads cut off from the rest.
 - **Public transit**: trips by bus, tram, subway, train and ferry from GTFS feeds, with walking over the road graph.
-- **Delivery stop ordering**: by travel time on the road, up to 100 stops, with the road line. The order is not proven to be the fastest one. A stop beside a road that is cut off from the main network starts at the closest road of that network, and a stop over 500 m away from it is refused. On the Toronto graph 10 stops take 1 to 5 s and 100 stops 21 to 39 s.
+- **Delivery stop ordering**: by travel time on the road, up to 100 stops, with the road line. The order is not proven to be the fastest one. A stop beside a private driveway or a road without a way back starts at the closest road that can be entered and left, and a stop over 500 m away from it is refused. On the Toronto graph 10 stops take 1 to 5 s and 100 stops 21 to 39 s.
 - **Coverage check**: a route, isochrone or network analysis point outside the loaded network is refused with a message naming the network bounds. The bounds are the ones declared in the OSM file, otherwise the node extent grown by the longest edge.
 
 ## Architecture

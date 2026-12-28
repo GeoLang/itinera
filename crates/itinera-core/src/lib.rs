@@ -18,6 +18,7 @@ mod stop_order;
 #[cfg(test)]
 mod test_roads;
 mod travel_time_targets;
+mod two_way_network;
 
 pub use astar::astar;
 pub use busiest_roads::{BusiestRoads, BusyRoad, busiest_roads};
@@ -31,3 +32,4 @@ pub use route::{Route, RouteStep, StepManeuver, route_from_edges};
 pub use separate_parts::{SeparatePart, separate_parts};
 pub use stop_order::{OrderedTrip, fastest_stop_order};
 pub use travel_time_targets::TravelTimeTargets;
+pub use two_way_network::edges_of_the_largest_two_way_network;

@@ -21,7 +21,7 @@ use itinera_graph::{Coord, Graph, RoadPoint, SpeedProfile};
 
 use crate::map_match::match_handler;
 use crate::metrics;
-use crate::public_roads::{busiest_roads_handler, cut_off_roads_handler, edges_of_the_main_part};
+use crate::public_roads::{busiest_roads_handler, cut_off_roads_handler, edges_with_a_way_back};
 use crate::state::AppState;
 use crate::transit::{transit_feeds, transit_isochrone, transit_plan};
 
@@ -432,13 +432,13 @@ async fn delivery_optimize(
         )));
     }
 
-    // the closest road to an address can be a private driveway that no public road leads to
-    let is_main = edges_of_the_main_part(&state).await;
+    // the closest road to an address can be a private driveway or a one-way dead end
+    let has_way_back = edges_with_a_way_back(&state).await;
     let snap = |label: String, lat: f64, lon: f64| {
         let coord = checked_coord(&label, lat, lon).map_err(bad_request)?;
         let point = state
             .graph
-            .snap_to_edges(&label, coord, &state.profile, |edge| is_main[edge])
+            .snap_to_edges(&label, coord, &state.profile, |edge| has_way_back[edge])
             .map_err(bad_request)?;
         let distance_m = snap_distance_m(&state.graph, coord, &point);
         if distance_m > MAX_STOP_FROM_ROAD_M {

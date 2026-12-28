@@ -7,7 +7,9 @@ use axum::response::{IntoResponse, Json};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{OnceCell, Semaphore};
 
-use itinera_core::{SeparatePart, busiest_roads, separate_parts};
+use itinera_core::{
+    SeparatePart, busiest_roads, edges_of_the_largest_two_way_network, separate_parts,
+};
 use itinera_graph::{Graph, SERVICE_CLASS, SpeedProfile, road_class_name};
 
 use crate::handlers::{ErrorResponse, bad_request, resolve_profile, run_with_permit};
@@ -27,7 +29,7 @@ struct AnswerPerMode([Arc<OnceCell<Bytes>>; TRAVEL_MODE_COUNT]);
 pub(crate) struct PublicRoads {
     busiest: AnswerPerMode,
     cut_off: AnswerPerMode,
-    main_part: Arc<OnceCell<Arc<Vec<bool>>>>,
+    edges_with_a_way_back: Arc<OnceCell<Arc<Vec<bool>>>>,
     // the first answer of a mode can take a minute, and other requests keep their permits
     permit: Arc<Semaphore>,
 }
@@ -37,26 +39,21 @@ impl Default for PublicRoads {
         Self {
             busiest: AnswerPerMode::default(),
             cut_off: AnswerPerMode::default(),
-            main_part: Arc::default(),
+            edges_with_a_way_back: Arc::default(),
             permit: Arc::new(Semaphore::new(1)),
         }
     }
 }
 
-pub(crate) async fn edges_of_the_main_part(state: &AppState) -> Arc<Vec<bool>> {
-    let main_part = state.public_roads.main_part.get_or_init(|| {
+pub(crate) async fn edges_with_a_way_back(state: &AppState) -> Arc<Vec<bool>> {
+    let kept = &state.public_roads.edges_with_a_way_back;
+    let edges = kept.get_or_init(|| {
         let (graph, profile) = (state.graph.clone(), state.profile.clone());
         run_with_permit(&state.public_roads.permit, move || {
-            let mut is_main = vec![false; graph.num_edges()];
-            if let Some(longest) = separate_parts(&graph, &profile).first() {
-                for &edge_index in &longest.edge_indices {
-                    is_main[edge_index] = true;
-                }
-            }
-            Arc::new(is_main)
+            Arc::new(edges_of_the_largest_two_way_network(&graph, &profile))
         })
     });
-    main_part.await.clone()
+    edges.await.clone()
 }
 
 #[derive(Debug, Deserialize)]

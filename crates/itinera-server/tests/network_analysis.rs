@@ -523,24 +523,33 @@ async fn a_stop_far_from_the_main_network_is_refused_by_its_number() {
 }
 
 #[tokio::test]
-async fn a_stop_that_can_be_entered_but_not_left_is_refused_by_its_number() {
+async fn a_stop_behind_banned_turns_is_refused_by_its_number() {
     let Graph {
         mut nodes,
         mut edges,
         ..
     } = diamond();
     nodes.push(node(4, 48.02, 2.00));
-    edges.push(Edge {
-        oneway: true,
-        ..bidi(1, 4, 1000.0, 9).remove(0)
-    });
+    edges.extend(bidi(1, 4, 1000.0, 9));
+    let mut graph = Graph::build(nodes, edges);
+    // 4 is reached only from 1, after one of these two roads
+    for from_way in [1, 2] {
+        graph.add_restriction(TurnRestriction {
+            via_node: NodeId(1),
+            from_way,
+            to_way: 9,
+            restriction_type: RestrictionType::No,
+            is_straight_on: false,
+            applies_to: TravelModes::ALL,
+        });
+    }
 
     let (status, body) = post_json(
-        Graph::build(nodes, edges),
+        graph,
         "/delivery/optimize",
         json!({
             "depot": { "lat": 48.00, "lng": 2.00 },
-            "stops": [delivery_stop("a", 48.01, 2.00), delivery_stop("b", 48.02, 2.00)],
+            "stops": [delivery_stop("a", 48.00, 2.01), delivery_stop("b", 48.02, 2.00)],
         }),
     )
     .await;
