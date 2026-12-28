@@ -230,6 +230,16 @@ impl Graph {
         coord: Coord,
         profile: &SpeedProfile,
     ) -> Result<RoadPoint, String> {
+        self.snap_to_edges(label, coord, profile, |_| true)
+    }
+
+    pub fn snap_to_edges(
+        &self,
+        label: &str,
+        coord: Coord,
+        profile: &SpeedProfile,
+        is_wanted: impl Fn(usize) -> bool,
+    ) -> Result<RoadPoint, String> {
         let coverage = self.coverage().ok_or_else(empty_network)?;
         if !coverage.contains(coord) {
             return Err(format!(
@@ -242,12 +252,14 @@ impl Graph {
                 coverage.max_lat
             ));
         }
-        let closest = self.closest_open_edge(coord, profile).ok_or_else(|| {
-            format!(
-                "the loaded road network has no road open to the {:?} profile",
-                profile.mode
-            )
-        })?;
+        let closest = self
+            .closest_open_edge(coord, profile, is_wanted)
+            .ok_or_else(|| {
+                format!(
+                    "the loaded road network has no road open to the {:?} profile",
+                    profile.mode
+                )
+            })?;
         Ok(self.road_point(&closest, profile))
     }
 
@@ -327,7 +339,12 @@ impl Graph {
         found
     }
 
-    fn closest_open_edge(&self, coord: Coord, profile: &SpeedProfile) -> Option<ClosestOnEdge> {
+    fn closest_open_edge(
+        &self,
+        coord: Coord,
+        profile: &SpeedProfile,
+        is_wanted: impl Fn(usize) -> bool,
+    ) -> Option<ClosestOnEdge> {
         let mut closest: Option<ClosestOnEdge> = None;
         for (indexed, squared_distance_to_box) in self
             .edge_index()
@@ -342,7 +359,7 @@ impl Graph {
             }
             let edge_index = indexed.data as usize;
             let edge = &self.edges[edge_index];
-            if !self.is_open_to(edge, profile) {
+            if !is_wanted(edge_index) || !self.is_open_to(edge, profile) {
                 continue;
             }
             let candidate = self.closest_on_edge(edge_index, coord);

@@ -564,7 +564,7 @@ paths:
                     items:
                       $ref: '#/components/schemas/LatLonPair'
         '400':
-          description: No stops or too many, a point outside the network, or a stop that no road joins with the others
+          description: No stops or too many, a point outside the network or over 500 m from its roads, or a stop that no road joins with the others
           content:
             application/json:
               schema:

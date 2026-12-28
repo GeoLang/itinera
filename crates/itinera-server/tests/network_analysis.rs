@@ -478,13 +478,69 @@ async fn stops_are_ordered_by_road_time_with_the_road_line() {
 }
 
 #[tokio::test]
-async fn a_stop_without_a_road_to_it_is_refused_by_its_number() {
+async fn a_stop_beside_a_cut_off_road_is_reached_from_the_main_network() {
+    let Graph {
+        mut nodes,
+        mut edges,
+        ..
+    } = diamond();
+    // a driveway of 100 m, 15 m from the road between 0 and 1
+    nodes.extend([node(4, 48.004, 2.0002), node(5, 48.005, 2.0002)]);
+    edges.extend(bidi(4, 5, 100.0, 9));
+
     let (status, body) = post_json(
-        two_components(),
+        Graph::build(nodes, edges),
         "/delivery/optimize",
         json!({
             "depot": { "lat": 48.00, "lng": 2.00 },
-            "stops": [delivery_stop("a", 48.01, 2.00), delivery_stop("b", 49.00, 3.00)],
+            "stops": [delivery_stop("a", 48.005, 2.0002)],
+            "return_to_depot": false,
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!((body["total_distance_m"].as_f64().unwrap() - 500.0).abs() < 0.1);
+}
+
+#[tokio::test]
+async fn a_stop_far_from_the_main_network_is_refused_by_its_number() {
+    let (status, body) = post_json(
+        diamond(),
+        "/delivery/optimize",
+        json!({
+            "depot": { "lat": 48.00, "lng": 2.00 },
+            "stops": [delivery_stop("a", 48.01, 2.00), delivery_stop("b", 48.005, 1.99)],
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        body["error"],
+        "stop 2 is 744 m from the closest road of the network, max 500"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_that_can_be_entered_but_not_left_is_refused_by_its_number() {
+    let Graph {
+        mut nodes,
+        mut edges,
+        ..
+    } = diamond();
+    nodes.push(node(4, 48.02, 2.00));
+    edges.push(Edge {
+        oneway: true,
+        ..bidi(1, 4, 1000.0, 9).remove(0)
+    });
+
+    let (status, body) = post_json(
+        Graph::build(nodes, edges),
+        "/delivery/optimize",
+        json!({
+            "depot": { "lat": 48.00, "lng": 2.00 },
+            "stops": [delivery_stop("a", 48.01, 2.00), delivery_stop("b", 48.02, 2.00)],
         }),
     )
     .await;
@@ -493,24 +549,6 @@ async fn a_stop_without_a_road_to_it_is_refused_by_its_number() {
     assert_eq!(
         body["error"],
         "no road joins stop 2 with the other places in both directions"
-    );
-}
-
-#[tokio::test]
-async fn a_first_stop_at_a_cut_off_depot_is_the_one_refused() {
-    let stops = [(49.00, 3.00), (48.00, 2.00), (48.01, 2.00), (48.00, 2.00)]
-        .map(|(lat, lon)| delivery_stop("a", lat, lon));
-    let (status, body) = post_json(
-        two_components(),
-        "/delivery/optimize",
-        json!({ "depot": { "lat": 49.00, "lng": 3.00 }, "stops": stops }),
-    )
-    .await;
-
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body["error"],
-        "no road joins stop 1 with the other places in both directions"
     );
 }
 

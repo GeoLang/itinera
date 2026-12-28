@@ -27,6 +27,7 @@ struct AnswerPerMode([Arc<OnceCell<Bytes>>; TRAVEL_MODE_COUNT]);
 pub(crate) struct PublicRoads {
     busiest: AnswerPerMode,
     cut_off: AnswerPerMode,
+    main_part: Arc<OnceCell<Arc<Vec<bool>>>>,
     // the first answer of a mode can take a minute, and other requests keep their permits
     permit: Arc<Semaphore>,
 }
@@ -36,9 +37,26 @@ impl Default for PublicRoads {
         Self {
             busiest: AnswerPerMode::default(),
             cut_off: AnswerPerMode::default(),
+            main_part: Arc::default(),
             permit: Arc::new(Semaphore::new(1)),
         }
     }
+}
+
+pub(crate) async fn edges_of_the_main_part(state: &AppState) -> Arc<Vec<bool>> {
+    let main_part = state.public_roads.main_part.get_or_init(|| {
+        let (graph, profile) = (state.graph.clone(), state.profile.clone());
+        run_with_permit(&state.public_roads.permit, move || {
+            let mut is_main = vec![false; graph.num_edges()];
+            if let Some(longest) = separate_parts(&graph, &profile).first() {
+                for &edge_index in &longest.edge_indices {
+                    is_main[edge_index] = true;
+                }
+            }
+            Arc::new(is_main)
+        })
+    });
+    main_part.await.clone()
 }
 
 #[derive(Debug, Deserialize)]

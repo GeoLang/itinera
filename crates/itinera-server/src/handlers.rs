@@ -21,7 +21,7 @@ use itinera_graph::{Coord, Graph, RoadPoint, SpeedProfile};
 
 use crate::map_match::match_handler;
 use crate::metrics;
-use crate::public_roads::{busiest_roads_handler, cut_off_roads_handler};
+use crate::public_roads::{busiest_roads_handler, cut_off_roads_handler, edges_of_the_main_part};
 use crate::state::AppState;
 use crate::transit::{transit_feeds, transit_isochrone, transit_plan};
 
@@ -408,6 +408,7 @@ struct OrderedStop {
 }
 
 const MAX_DELIVERY_STOPS: usize = 100;
+const MAX_STOP_FROM_ROAD_M: f64 = 500.0;
 
 struct PlannedTrip {
     order: Vec<usize>,
@@ -431,14 +432,22 @@ async fn delivery_optimize(
         )));
     }
 
+    // the closest road to an address can be a private driveway that no public road leads to
+    let is_main = edges_of_the_main_part(&state).await;
     let snap = |label: String, lat: f64, lon: f64| {
-        checked_coord(&label, lat, lon)
-            .and_then(|coord| {
-                state
-                    .graph
-                    .snap_within_coverage(&label, coord, &state.profile)
-            })
-            .map_err(bad_request)
+        let coord = checked_coord(&label, lat, lon).map_err(bad_request)?;
+        let point = state
+            .graph
+            .snap_to_edges(&label, coord, &state.profile, |edge| is_main[edge])
+            .map_err(bad_request)?;
+        let distance_m = snap_distance_m(&state.graph, coord, &point);
+        if distance_m > MAX_STOP_FROM_ROAD_M {
+            return Err(bad_request(format!(
+                "{label} is {distance_m:.0} m from the closest road of the network, max \
+                 {MAX_STOP_FROM_ROAD_M}"
+            )));
+        }
+        Ok(point)
     };
     let mut places = vec![snap("the depot".into(), req.depot.lat, req.depot.lng)?];
     for (stop, number) in req.stops.iter().zip(1..) {
