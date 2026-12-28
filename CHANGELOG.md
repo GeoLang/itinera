@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+- 2026-12-28: `POST /match` returns the roads and kilometres driven, along the road network, where it
+  joined the snapped points with straight lines. It takes 20,000 points and the profiles of the other
+  routes.
+- 2026-12-28: `POST /delivery/optimize` orders stops by road time and returns the road line. At most
+  100 stops, was 500.
+- 2026-12-28: `GET /network/busiest-roads` and `GET /network/cut-off-roads` replace
+  `POST /network/betweenness` and `POST /network/components`.
+- 2026-12-28: travel time tables are about three times faster.
+
 ## [0.5.0] - 2026-12-24
 
 - 2026-12-23: `itinera serve` takes `--trip-updates` and `--service-alerts` with GTFS-Realtime URLs,
