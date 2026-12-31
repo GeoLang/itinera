@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-30
+
 - 2026-12-28: `POST /match` returns the roads and kilometres driven, along the road network, where it
   joined the snapped points with straight lines. It takes 20,000 points and the profiles of the other
   routes.
